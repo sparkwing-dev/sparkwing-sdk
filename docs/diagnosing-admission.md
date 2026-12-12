@@ -52,6 +52,25 @@ connections and dropped polls hold no admission authority.
 Journal writes do not hold admission. Policy endpoint URLs in records keep only
 the scheme, host and path. Userinfo, query parameters and fragments are omitted.
 
+## When several runs lose their leases together
+
+Read the keeper records for each affected run with
+`sparkwing runs grep --run RUN --grep host_lease_keeper -o json`.
+For each claim generation, compare the last recorded successful
+`renewal_finish` with the first recorded error and the runner log. A sweep can recover several expired claims in
+one pass. Its timestamp tells you when the controller recovered them. An owner
+can renew a job it claimed for itself, so check the owner's renewals as well.
+
+On Unix, capture both processes while renewals are still stalled. Send
+`SIGUSR1` to the daemon and local runner for the affected Sparkwing home.
+Each signal replaces the stack file beside the process log. Copy
+`d.log.stacks` and `runner.log.stacks` to timestamped files before signaling
+the processes again. Compare the heartbeat handler and the headroom sampler
+in the daemon dump. If both are waiting for a database connection, look for
+the goroutine already using the SQLite writer. The runner dump shows whether
+a renewal is waiting for a response. A later snapshot can show whether the
+same operation is still in progress.
+
 ## Queue views
 
 ```sh
