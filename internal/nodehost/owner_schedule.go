@@ -65,7 +65,9 @@ func (h *OwnerHost) schedule(parent context.Context, input RunInput, accepted Ac
 	}
 	ctx, cancel := context.WithCancelCause(parent)
 	// safety: returning a job can end its node lease while the run is still waiting for its slot.
-	ctx = context.WithValue(ctx, ownerSlotLifetimeKey{}, ctx)
+	slotCtx, stopSlotWait := context.WithCancel(ctx)
+	defer stopSlotWait()
+	h.executionAdmission.waitForOwnerSlot = func(resume func(context.Context)) { resume(slotCtx) }
 	var workers sync.WaitGroup
 	defer func() { cancel(context.Canceled); workers.Wait() }()
 	holders := ownerJobChanges{changed: make(chan struct{})}
@@ -160,6 +162,9 @@ schedule:
 			return RunCompletion{}, err
 		}
 		snapshot := heldSnapshot
+		if snapshot.Run.CancelRequestedAt != nil {
+			stopSlotWait()
+		}
 		if snapshot.Run.ID != input.RunID {
 			return RunCompletion{}, errors.New("scheduling changed the run identity")
 		}

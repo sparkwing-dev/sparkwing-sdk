@@ -14,11 +14,12 @@ import (
 
 // StartGate asks the store for permission before acquiring optional host compute.
 type StartGate struct {
-	state    CapacityStore
-	compute  *LocalAdmission
-	required bool
-	billing  func(context.Context, NodeInput) *capability.BillingProvenance
-	Queued   func(context.Context, runspec.NodeRef, runstate.AcquireSlotResponse) error
+	waitForOwnerSlot func(func(context.Context))
+	state            CapacityStore
+	compute          *LocalAdmission
+	required         bool
+	billing          func(context.Context, NodeInput) *capability.BillingProvenance
+	Queued           func(context.Context, runspec.NodeRef, runstate.AcquireSlotResponse) error
 }
 
 // safety: four slots let warm lookups overlap while bounding work outside machine admission.
@@ -55,7 +56,7 @@ func (g StartGate) claimPermit(ctx context.Context, input NodeInput, leave func(
 		return runstate.AcquireSlotResponse{}, errors.New("local execution requires machine admission")
 	}
 	binding := runstate.CapacityBinding{RunID: input.Accepted.RunID, NodeID: input.NodeID, Generation: int64(input.Generation)}
-	return awaitStart(ctx, g.state, binding, executorActor(input), func(response runstate.AcquireSlotResponse) error {
+	permit, resume, err := awaitStart(ctx, g.state, binding, executorActor(input), func(response runstate.AcquireSlotResponse) error {
 		if leave != nil {
 			leave()
 		}
@@ -64,6 +65,14 @@ func (g StartGate) claimPermit(ctx context.Context, input NodeInput, leave func(
 		}
 		return g.Queued(ctx, runspec.NodeRef{RunID: runspec.RunID(binding.RunID), NodeID: runspec.NodeID(binding.NodeID)}, response)
 	})
+	if resume != nil {
+		if g.waitForOwnerSlot != nil {
+			g.waitForOwnerSlot(resume)
+		} else {
+			resume(ctx)
+		}
+	}
+	return permit, err
 }
 
 func (g StartGate) executeClaim(ctx context.Context, input NodeInput, leave func(), host NodeHost, execute func(context.Context, func(context.Context, NodeInput) error) error) error {

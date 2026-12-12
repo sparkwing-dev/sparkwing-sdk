@@ -19,6 +19,7 @@ type capacityProbe struct {
 	bindings     []runstate.CapacityBinding
 	admit        func(context.Context) (runstate.AcquireSlotResponse, error)
 	relinquished int
+	onReturn     func() error
 }
 
 func (s *capacityProbe) MayStart(ctx context.Context, binding runstate.CapacityBinding, _ runstate.Actor) (runstate.AcquireSlotResponse, error) {
@@ -28,6 +29,9 @@ func (s *capacityProbe) MayStart(ctx context.Context, binding runstate.CapacityB
 
 func (s *capacityProbe) RelinquishStart(context.Context, runstate.CapacityBinding, runstate.Actor) error {
 	s.relinquished++
+	if s.onReturn != nil {
+		return s.onReturn()
+	}
 	return nil
 }
 
@@ -303,41 +307,71 @@ func TestAdmissionRaceSuspendsThenReacquiresAfterCapacityFrees(t *testing.T) {
 	}
 }
 
-func TestReturnedClaimWaitsWithItsOwnerLifetime(t *testing.T) {
+func TestAdmissionWaiterCountedThroughClaimReturn(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			gate, probe, accepted, row := capacityFixture(t)
+			probe.admit = func(context.Context) (runstate.AcquireSlotResponse, error) {
+				if len(probe.bindings) == 1 {
+					return runstate.AcquireSlotResponse{Kind: runstate.AcquireQueued}, nil
+				}
+				return runstate.AcquireSlotResponse{Kind: runstate.AcquireGranted}, nil
+			}
+			entered, reply := make(chan struct{}), make(chan struct{})
+			var returnErr error
+			if fails {
+				returnErr = errors.New("store refused the return")
+			}
+			probe.onReturn = func() error { close(entered); <-reply; return returnErr }
+			stopped, waited := 0, false
+			ctx := WithAdmissionWait(t.Context(), func() (ResumeAdmission, func()) {
+				return func(context.Context) (bool, func(context.Context)) {
+					return false, func(context.Context) {
+						waited = true
+						if stopped != 1 {
+							t.Error("owner waited before the runner stopped counting its returned claim")
+						}
+					}
+				}, func() { stopped++ }
+			})
+			done := make(chan error, 1)
+			go func() {
+				done <- gate.claimedNode(ctx, NodeInput{Accepted: accepted, NodeID: string(row.Ref.NodeID), Generation: row.Generation}, nil, func(context.Context) error {
+					t.Error("returned job executed")
+					return nil
+				})
+			}()
+			<-entered
+			if stopped != 0 || waited {
+				t.Errorf("before store reply: stopped=%d waited=%t", stopped, waited)
+			}
+			close(reply)
+			if err := <-done; !errors.Is(err, returnErr) || waited == fails || stopped != 1 {
+				t.Errorf("after store reply: stopped=%d waited=%t err=%v, store error=%v", stopped, waited, err, returnErr)
+			}
+		})
+	}
+}
+
+func TestAdmissionGrantAfterCancellationReturnsItsCause(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		gate, probe, accepted, row := capacityFixture(t)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		reason := errors.New("run cancelled before grant")
 		probe.admit = func(context.Context) (runstate.AcquireSlotResponse, error) {
 			if len(probe.bindings) == 1 {
 				return runstate.AcquireSlotResponse{Kind: runstate.AcquireQueued}, nil
 			}
+			cancel(reason)
 			return runstate.AcquireSlotResponse{Kind: runstate.AcquireGranted}, nil
 		}
-		owner, stopOwner := context.WithCancel(t.Context())
-		defer stopOwner()
-		claim, stopClaim := context.WithCancel(context.WithValue(owner, ownerSlotLifetimeKey{}, owner))
-		defer stopClaim()
-		waited := false
-		ctx := WithAdmissionWait(claim, func() (ResumeAdmission, func()) {
-			return func(context.Context) (bool, func(context.Context)) {
-				return false, func(slot context.Context) {
-					waited = true
-					stopClaim()
-					if probe.relinquished != 1 || slot.Err() != nil {
-						t.Fatal("owner lost its wait when its returned claim ended")
-					}
-					stopOwner()
-					if slot.Err() != context.Canceled {
-						t.Fatal("slot wait outlived its owner")
-					}
-				}
-			}, func() {}
-		})
 		err := gate.claimedNode(ctx, NodeInput{Accepted: accepted, NodeID: string(row.Ref.NodeID), Generation: row.Generation}, nil, func(context.Context) error {
-			t.Fatal("returned claim executed")
+			t.Error("job ran after cancellation")
 			return nil
 		})
-		if err != nil || !waited {
-			t.Fatalf("returned claim: waited=%t error=%v", waited, err)
+		if !errors.Is(err, reason) || probe.relinquished != 0 {
+			t.Fatalf("cancelled grant: err=%v, relinquished=%d", err, probe.relinquished)
 		}
 	})
 }

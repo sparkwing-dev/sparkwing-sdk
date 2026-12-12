@@ -13,8 +13,6 @@ const waiterPoll = 100 * time.Millisecond
 
 type admissionWaitKey struct{}
 
-type ownerSlotLifetimeKey struct{}
-
 // ResumeAdmission reports whether the job reacquired its runner slot. On a miss,
 // return the unstarted claim before calling afterRelease with the owner's context, if provided.
 type ResumeAdmission func(context.Context) (acquired bool, afterRelease func(context.Context))
@@ -56,7 +54,7 @@ type admissionFailure struct {
 func (e *admissionFailure) Error() string { return e.Err.Error() }
 func (e *admissionFailure) Unwrap() error { return e.Err }
 
-func awaitStart(ctx context.Context, state CapacityStore, binding runstate.CapacityBinding, actor runstate.Actor, queued func(runstate.AcquireSlotResponse) error) (runstate.AcquireSlotResponse, error) {
+func awaitStart(ctx context.Context, state CapacityStore, binding runstate.CapacityBinding, actor runstate.Actor, queued func(runstate.AcquireSlotResponse) error) (runstate.AcquireSlotResponse, func(context.Context), error) {
 	tick := time.NewTimer(waiterPoll)
 	defer tick.Stop()
 	delay := waiterPoll
@@ -65,60 +63,56 @@ func awaitStart(ctx context.Context, state CapacityStore, binding runstate.Capac
 	defer func() { stop() }()
 	for {
 		if err := context.Cause(ctx); err != nil {
-			return runstate.AcquireSlotResponse{}, err
+			return runstate.AcquireSlotResponse{}, nil, err
 		}
 		response, err := state.MayStart(ctx, binding, actor)
 		if err != nil {
-			return runstate.AcquireSlotResponse{}, err
+			return runstate.AcquireSlotResponse{}, nil, err
 		}
 		switch response.Kind {
 		case runstate.AcquireGranted, runstate.AcquireCancellingOthers:
 			if resume != nil {
 				acquired, afterRelease := resume(ctx)
 				if err := context.Cause(ctx); err != nil {
-					return runstate.AcquireSlotResponse{}, err
+					return runstate.AcquireSlotResponse{}, nil, err
 				}
 				if !acquired {
 					err := state.RelinquishStart(ctx, binding, actor)
-					if err == nil && afterRelease != nil {
-						owner, ok := ctx.Value(ownerSlotLifetimeKey{}).(context.Context)
-						if !ok {
-							owner = ctx
-						}
-						afterRelease(owner)
+					if err != nil {
+						return runstate.AcquireSlotResponse{}, nil, err
 					}
-					return runstate.AcquireSlotResponse{}, err
+					return runstate.AcquireSlotResponse{}, afterRelease, nil
 				}
 			}
-			return response, context.Cause(ctx)
+			return response, nil, context.Cause(ctx)
 		case runstate.AcquireSkipped:
-			return runstate.AcquireSlotResponse{}, &admissionFailure{Outcome: runstate.NodeSkipped, Err: errors.New("concurrency capacity is full"), committed: true}
+			return runstate.AcquireSlotResponse{}, nil, &admissionFailure{Outcome: runstate.NodeSkipped, Err: errors.New("concurrency capacity is full"), committed: true}
 		case runstate.AcquireFailed:
 			failure := errors.New("concurrency capacity is full")
 			if response.FailureReason == store.FailureQueueTimeout {
 				failure = errQueueTimeout
 			}
-			return runstate.AcquireSlotResponse{}, &admissionFailure{Outcome: runstate.NodeFailed, Reason: response.FailureReason, Err: failure, committed: true}
+			return runstate.AcquireSlotResponse{}, nil, &admissionFailure{Outcome: runstate.NodeFailed, Reason: response.FailureReason, Err: failure, committed: true}
 		case runstate.AcquireQueued:
 			if resume == nil {
 				resume, stop = AdmissionWait(ctx)
 				if resume == nil {
-					return runstate.AcquireSlotResponse{}, state.RelinquishStart(ctx, binding, actor)
+					return runstate.AcquireSlotResponse{}, nil, state.RelinquishStart(ctx, binding, actor)
 				}
 			}
 			if queued != nil {
 				if err := queued(response); err != nil {
-					return runstate.AcquireSlotResponse{}, err
+					return runstate.AcquireSlotResponse{}, nil, err
 				}
 				queued = nil
 			}
 		default:
-			return runstate.AcquireSlotResponse{}, errors.New("start decision is unknown")
+			return runstate.AcquireSlotResponse{}, nil, errors.New("start decision is unknown")
 		}
 		tick.Reset(delay)
 		select {
 		case <-ctx.Done():
-			return runstate.AcquireSlotResponse{}, context.Cause(ctx)
+			return runstate.AcquireSlotResponse{}, nil, context.Cause(ctx)
 		case <-tick.C:
 		}
 		delay = min(2*delay, time.Second)

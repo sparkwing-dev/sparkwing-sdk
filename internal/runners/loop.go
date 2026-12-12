@@ -335,7 +335,8 @@ func (l *Loop) run(ctx context.Context) (policyErr, runErr error) {
 		}
 		release = hold(release)
 		go func() {
-			var slotMu sync.Mutex
+			slotGuard := make(chan struct{}, 1)
+			unlockSlot := func() { <-slotGuard }
 			// safety: a wait resumed after Host returned must not take a slot nothing would release.
 			finished := false
 			changed := func() {
@@ -345,11 +346,13 @@ func (l *Loop) run(ctx context.Context) (policyErr, runErr error) {
 				}
 			}
 			tryResume := func() bool {
-				// safety: a sibling can hold slotMu while waiting for this same inventory.
-				if !slotMu.TryLock() {
+				// safety: a sibling can hold the guard while waiting for this same inventory.
+				select {
+				case slotGuard <- struct{}{}:
+				default:
 					return false
 				}
-				defer slotMu.Unlock()
+				defer unlockSlot()
 				if finished {
 					return false
 				}
@@ -366,16 +369,20 @@ func (l *Loop) run(ctx context.Context) (policyErr, runErr error) {
 				}
 			}
 			hostCtx = nodehost.WithAwaitSlot(hostCtx, func() func(context.Context) {
-				slotMu.Lock()
+				slotGuard <- struct{}{}
 				if release != nil {
 					release()
 					release = nil
 				}
 				changed()
-				slotMu.Unlock()
+				unlockSlot()
 				return func(ctx context.Context) {
-					slotMu.Lock()
-					defer slotMu.Unlock()
+					select {
+					case slotGuard <- struct{}{}:
+					case <-ctx.Done():
+						return
+					}
+					defer unlockSlot()
 					if release == nil && !finished && ctx.Err() == nil {
 						select {
 						case slots <- struct{}{}:
@@ -398,7 +405,6 @@ func (l *Loop) run(ctx context.Context) (policyErr, runErr error) {
 					once.Do(func() { <-admissionWaiters; changed() })
 				}
 				return func(ctx context.Context) (bool, func(context.Context)) {
-					defer stop()
 					if ctx.Err() != nil {
 						return false, nil
 					}
@@ -415,13 +421,13 @@ func (l *Loop) run(ctx context.Context) (policyErr, runErr error) {
 				slog.InfoContext(hostCtx, "runner claimed run", "run_id", unit.RunID)
 			}
 			err := l.Host.Host(hostCtx, unit)
-			slotMu.Lock()
+			slotGuard <- struct{}{}
 			finished = true
 			if release != nil {
 				release()
 				release = nil
 			}
-			slotMu.Unlock()
+			unlockSlot()
 			if unit.Unit == capability.UnitTrigger {
 				slog.InfoContext(hostCtx, "runner released run", "run_id", unit.RunID)
 			}
