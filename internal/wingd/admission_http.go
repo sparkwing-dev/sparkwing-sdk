@@ -769,7 +769,7 @@ func (d *Daemon) processAdmissionHTTP(w http.ResponseWriter, r *http.Request, su
 		}
 		if request.Finished && prior.Counters != nil {
 			exit.registered = prior.Counters
-			exit.Owner, exit.HeldSince = owner.pid, owner.startAt
+			exit.Owner, exit.HeldSince = owner.pid, d.admissionTickets[owner.ticketID].rootHeldSince(owner.startAt)
 			d.commandExits = append(d.commandExits, exit)
 		}
 		writeAdmissionJSON(w, ticket.Result)

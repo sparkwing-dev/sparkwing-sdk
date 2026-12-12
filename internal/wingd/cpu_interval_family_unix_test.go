@@ -26,14 +26,12 @@ func TestCPUIntervalReapedChildAfterRelease(t *testing.T) {
 	cmd := procenv.HostCommand("/bin/sh", "-c", `sleep 600 &
 existing=$!
 echo ready
-read clean
-kill "$existing"
-wait "$existing"
-echo clean
 read start
 printf 'burn\nexit\n' | "$1" -test.run='^TestCPUIntervalWorker$' -- interval-worker >/dev/null || exit 1
 echo reaped
-read stop`, "sh", os.Args[0])
+read stop
+kill "$existing"
+wait "$existing" || true`, "sh", os.Args[0])
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -73,10 +71,6 @@ read stop`, "sh", os.Args[0])
 	if !d.admissionTickets[held.ID].Commands[pid].Counters.FamilyUncertain {
 		t.Fatal("registration missed the existing child")
 	}
-	if _, err := fmt.Fprintln(stdin, "clean"); err != nil {
-		t.Fatal(err)
-	}
-	expect("clean")
 	p := &platformSampler{}
 	poll := func() (HostStat, float64) {
 		t.Helper()

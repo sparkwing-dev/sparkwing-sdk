@@ -1,8 +1,8 @@
 package wingd
 
 type reapedTransfer struct {
-	seconds, unlinked float64
-	uncertain         bool
+	seconds, unlinked, receiptSeconds float64
+	uncertain                         bool
 }
 
 type reapCensus struct {
@@ -35,6 +35,7 @@ func (c reapCensus) transfers(before map[int]processCPUReading) (map[processIden
 			if _, ok := c.owner(p); ok {
 				t := debits[p]
 				t.seconds += exit.Seconds + exit.reapedSeconds
+				t.receiptSeconds += exit.Seconds + exit.reapedSeconds
 				debits[p] = t
 				linked = true
 				break

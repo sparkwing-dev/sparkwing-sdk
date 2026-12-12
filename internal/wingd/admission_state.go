@@ -31,6 +31,7 @@ type trackedCommand struct {
 }
 
 type admissionTicket struct {
+	RootHeldSince    time.Time              `json:"root_held_since,omitzero"`
 	Commands         map[int]trackedCommand `json:"commands,omitempty"`
 	TerminalAt       time.Time              `json:"terminal_at,omitempty"`
 	TerminalRevision uint64                 `json:"terminal_revision,omitempty"`
@@ -133,6 +134,13 @@ func (d *Daemon) ticketParticipant(ticket *admissionTicket) *conn {
 	}
 }
 
+func (ticket *admissionTicket) rootHeldSince(fallback time.Time) time.Time {
+	if ticket != nil && !ticket.RootHeldSince.IsZero() {
+		return ticket.RootHeldSince
+	}
+	return fallback
+}
+
 func (d *Daemon) captureAdmissionDeliveriesLocked(deliveries []delivery) {
 	for _, dl := range deliveries {
 		ticket := d.admissionTickets[dl.c.ticketID]
@@ -146,6 +154,19 @@ func (d *Daemon) captureAdmissionDeliveriesLocked(deliveries []delivery) {
 			ticket.Result.Queued = nil
 			ticket.LeaseID = dl.c.leaseID
 			ticket.Started = dl.c.startAt
+			ticket.RootHeldSince = time.Time{}
+			for _, holder := range d.byRun {
+				if holder == dl.c || holder.role != roleHolder || holder.pid != dl.c.pid {
+					continue
+				}
+				other := d.admissionTickets[holder.ticketID]
+				if other == nil || other.Input.ProcessBirth != ticket.Input.ProcessBirth {
+					continue
+				}
+				if since := other.rootHeldSince(holder.startAt); since.Before(ticket.rootHeldSince(ticket.Started)) {
+					ticket.RootHeldSince = since
+				}
+			}
 		case *wingwire.Queued:
 			if ticket.Result.State == "cancelled" || ticket.Result.State == "evicted" {
 				continue

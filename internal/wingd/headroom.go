@@ -59,13 +59,13 @@ func (d *Daemon) refreshHostSample(refreshCapacity bool) {
 }
 
 func (d *Daemon) sampleHostAndOwned() (HostStat, map[int]float64, bool, error) {
-	// safety: the container clamp runs on the stat after this call, so reading
-	// TotalCores off the returned stat would bound owned CPU at the machine's
-	// capacity rather than at the smaller one admission actually hands out.
-	arbitrated := d.container.arbitratedCores(float64(runtime.NumCPU()))
+	// safety: a quota limits CPU over its enforcement period. Native counters can
+	// record a burst across all available processors in a shorter interval.
+	logicalCPUs := float64(runtime.NumCPU())
 	if native, ok := d.sampler.(*platformSampler); ok {
-		return d.sampleNativeInterval(native, arbitrated, readProcessCensus)
+		return d.sampleNativeInterval(native, logicalCPUs, readProcessCensus)
 	}
+	arbitrated := d.container.arbitratedCores(logicalCPUs)
 	roots := d.holderSample()
 	if paired, ok := d.sampler.(pairedHostOwnedSampler); ok {
 		return paired.SampleWithOwned(roots, arbitrated)
@@ -328,15 +328,16 @@ func (d *Daemon) holderSampleLocked() []OwnedRoot {
 		if c.role != roleHolder || c.pid <= 0 {
 			continue
 		}
+		ticket := d.admissionTickets[c.ticketID]
+		since := ticket.rootHeldSince(c.startAt)
 		root := byPID[c.pid]
 		if root == nil {
-			root = &OwnedRoot{PID: c.pid, HeldSince: c.startAt, Births: map[int]string{}, registered: map[int]*commandCounters{}}
+			root = &OwnedRoot{PID: c.pid, HeldSince: since, Births: map[int]string{}, registered: map[int]*commandCounters{}}
 			byPID[c.pid] = root
 		}
-		if c.startAt.Before(root.HeldSince) {
-			root.HeldSince = c.startAt
+		if since.Before(root.HeldSince) {
+			root.HeldSince = since
 		}
-		ticket := d.admissionTickets[c.ticketID]
 		if ticket == nil {
 			continue
 		}
