@@ -54,12 +54,19 @@ the scheme, host and path. Userinfo, query parameters and fragments are omitted.
 
 ## When several runs lose their leases together
 
-Read the keeper records for each affected run with
-`sparkwing runs grep --run RUN --grep host_lease_keeper -o json`.
-For each claim generation, compare the last recorded successful
-`renewal_finish` with the first recorded error and the runner log. A sweep can recover several expired claims in
-one pass. Its timestamp tells you when the controller recovered them. An owner
-can renew a job it claimed for itself, so check the owner's renewals as well.
+Use `sparkwing runs logs --run RUN --events-only -o json` to find the recovery
+event for each affected run or job, such as `run_requeued`, `job_requeued` or
+`run_failed`. The event records when the controller changed that claim's
+state. The lease may have expired earlier.
+
+Read `sparkwing runs grep --run RUN --grep host_lease_keeper -o json` for
+each affected run. Group records by keeper instance. Within each instance,
+find the last successful `renewal_finish` and the next failed renewal, or a
+`renewal_start` with no recorded finish. Compare those times with the runner
+log. A missing finish can also mean the trace was incomplete. Check the
+[sequence numbers and stream summary](observability.md#finding-a-run-and-its-logs).
+When a run owner claims a job itself, its renewals can extend the job lease.
+Check the OWNER records for that run as well as the NODE records for the job.
 
 On Unix, capture both processes while renewals are still stalled. Send
 `SIGUSR1` to the daemon and local runner for the affected Sparkwing home.

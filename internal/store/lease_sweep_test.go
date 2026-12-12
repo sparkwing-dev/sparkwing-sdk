@@ -61,7 +61,12 @@ func TestSweepRecoversExpiredRunWhileAnotherJobRenews(t *testing.T) {
 			}
 			return reaped
 		}
-		time.Sleep(time.Until(expiringRun.Award.LeaseExpiresAt))
+		time.Sleep(time.Until(expiringRun.Award.LeaseExpiresAt) - time.Nanosecond)
+		synctest.Wait()
+		if reaped := sweep(); len(reaped) != 0 {
+			t.Fatalf("sweep just before owner expiry: %+v", reaped)
+		}
+		time.Sleep(time.Nanosecond)
 		synctest.Wait()
 		if reaped := sweep(); len(reaped) != 1 || reaped[0].RunID != expiringRun.RunID || !reaped[0].Requeued {
 			t.Fatalf("sweep at the unrenewed owner's expiry: %+v", reaped)
