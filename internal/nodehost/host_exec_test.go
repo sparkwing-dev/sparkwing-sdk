@@ -422,36 +422,39 @@ func pidAlive(t *testing.T, path string) (int, bool) {
 	return pid, syscall.Kill(pid, 0) == nil
 }
 
+type commandObservation struct {
+	pid         int
+	birth       string
+	finished    bool
+	kernelBirth string
+}
+
 type commandMeasurementTracker struct {
-	tracked chan [2]string
+	tracked chan commandObservation
 }
 
 func (commandMeasurementTracker) TrackProcess(context.Context, int) error { return nil }
 
-func (c commandMeasurementTracker) TrackCommand(_ context.Context, pid int, birth string) error {
-	c.tracked <- [2]string{strconv.Itoa(pid), birth}
+func (c commandMeasurementTracker) TrackCommand(_ context.Context, pid int, birth string, finished bool) error {
+	actual, _ := procgroup.ProcessBirth(pid)
+	c.tracked <- commandObservation{pid, birth, finished, actual}
 	return nil
 }
 
-// A command that outlives the registration delay joins the job's machine measurement under its own session leader.
-func TestHostExecRegistersLongCommandsForMeasurement(t *testing.T) {
+func TestHostExecRegistersCommandsBeforeReaping(t *testing.T) {
 	dir := t.TempDir()
 	fifo := filepath.Join(dir, "measured.fifo")
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tracker := commandMeasurementTracker{tracked: make(chan [2]string, 1)}
+	tracker := commandMeasurementTracker{tracked: make(chan commandObservation, 1)}
 	h := startTrackedHostExecHarness(t, tracker, "go", "job", dir, nil)
 	release := make(chan error, 1)
 	go func() {
 		tracked := <-tracker.tracked
-		pid, err := strconv.Atoi(tracked[0])
-		if err == nil {
-			var birth string
-			birth, err = procgroup.ProcessBirth(pid)
-			if err == nil && (birth != tracked[1] || pid == h.session.cmd.Process.Pid) {
-				err = errors.New("tracked " + tracked[0] + " " + tracked[1] + ", live birth " + birth)
-			}
+		var err error
+		if tracked.finished || tracked.pid == h.session.cmd.Process.Pid || tracked.kernelBirth != tracked.birth || tracked.birth == "" {
+			err = errors.New("invalid command start observation")
 		}
 		if file, openErr := os.OpenFile(fifo, os.O_WRONLY, 0); openErr == nil {
 			_ = file.Close()
@@ -463,6 +466,17 @@ func TestHostExecRegistersLongCommandsForMeasurement(t *testing.T) {
 	}
 	if err := <-release; err != nil {
 		t.Fatal(err)
+	}
+	if err := h.session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case end := <-tracker.tracked:
+		if !end.finished || end.kernelBirth == "" || end.kernelBirth != end.birth {
+			t.Fatalf("exit observation before reap: %+v", end)
+		}
+	default:
+		t.Fatal("command reaped without reporting completion")
 	}
 }
 

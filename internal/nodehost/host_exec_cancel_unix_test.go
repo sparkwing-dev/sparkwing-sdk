@@ -194,7 +194,7 @@ func TestHostCommandReportsSessionCleanupFailure(t *testing.T) {
 			if trigger == "nonzero" && done.ExitCode != 7 {
 				t.Errorf("cleanup error replaced command failure: %+v", done)
 			}
-			if done.StartError != "" || observed == nil || observed.ProcessState == nil || done.ExitCode != observed.ProcessState.ExitCode() || done.Signaled != session.signaled(observed) {
+			if done.StartError != "" || observed == nil || observed.ProcessState == nil || done.ExitCode != observed.ProcessState.ExitCode() || done.Signaled != session.signaled(observed.ProcessState.ExitCode()) {
 				t.Errorf("observed command status lost: result=%+v state=%v", done, observed.ProcessState)
 			}
 			if string(done.Stdout) != strconv.Itoa(pid)+"\n" || string(done.Stderr) != "cleanup-stderr" {

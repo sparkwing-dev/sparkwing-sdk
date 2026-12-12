@@ -13,6 +13,22 @@ func guardedSessionSupport() error { return nil }
 
 var darwinSessionProcess = unix.SysctlKinfoProcSlice
 
+// ProcessBirth returns the birth token of a process, including an unreaped zombie.
+func ProcessBirth(pid int) (string, error) {
+	return processSessionBirth(pid, false)
+}
+
+func processSessionBirth(pid int, liveOnly bool) (string, error) {
+	processes, err := darwinSessionProcess("kern.proc.pid", pid)
+	if err != nil {
+		return "", err
+	}
+	if len(processes) != 1 || int(processes[0].Proc.P_pid) != pid || liveOnly && darwinProcessState(processes[0].Proc.P_stat) == "Z" {
+		return "", fmt.Errorf("%w: process %d", ErrProcessAbsent, pid)
+	}
+	return darwinBirthToken(processes[0]), nil
+}
+
 func sessionIdentity(pid int) (int, string, error) {
 	return darwinSessionIdentity(pid, false)
 }
@@ -24,18 +40,15 @@ func LiveProcessBirth(pid int) (string, error) {
 }
 
 func darwinSessionIdentity(pid int, liveOnly bool) (int, string, error) {
-	processes, err := darwinSessionProcess("kern.proc.pid", pid)
+	birth, err := processSessionBirth(pid, liveOnly)
 	if err != nil {
 		return 0, "", err
-	}
-	if len(processes) != 1 || int(processes[0].Proc.P_pid) != pid || liveOnly && darwinProcessState(processes[0].Proc.P_stat) == "Z" {
-		return 0, "", fmt.Errorf("%w: process %d", ErrProcessAbsent, pid)
 	}
 	sid, err := unix.Getsid(pid)
 	if err != nil {
 		return 0, "", err
 	}
-	return sid, darwinBirthToken(processes[0]), nil
+	return sid, birth, nil
 }
 
 func signalGuardSession(sessionID int, kill bool) error {

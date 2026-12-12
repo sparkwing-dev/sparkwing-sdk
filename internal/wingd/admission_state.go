@@ -24,7 +24,15 @@ const (
 	queueEventRefreshInterval   = 10 * time.Second
 )
 
+type trackedCommand struct {
+	Birth    string           `json:"birth"`
+	Counters *commandCounters `json:"counters,omitempty"`
+	Finished bool             `json:"finished,omitempty"`
+}
+
 type admissionTicket struct {
+	RootHeldSince    time.Time              `json:"root_held_since,omitzero"`
+	Commands         map[int]trackedCommand `json:"commands,omitempty"`
 	TerminalAt       time.Time              `json:"terminal_at,omitempty"`
 	TerminalRevision uint64                 `json:"terminal_revision,omitempty"`
 	MeasurementPID   int                    `json:"measurement_pid,omitempty"`
@@ -126,6 +134,13 @@ func (d *Daemon) ticketParticipant(ticket *admissionTicket) *conn {
 	}
 }
 
+func (ticket *admissionTicket) rootHeldSince(fallback time.Time) time.Time {
+	if ticket != nil && !ticket.RootHeldSince.IsZero() {
+		return ticket.RootHeldSince
+	}
+	return fallback
+}
+
 func (d *Daemon) captureAdmissionDeliveriesLocked(deliveries []delivery) {
 	for _, dl := range deliveries {
 		ticket := d.admissionTickets[dl.c.ticketID]
@@ -139,6 +154,19 @@ func (d *Daemon) captureAdmissionDeliveriesLocked(deliveries []delivery) {
 			ticket.Result.Queued = nil
 			ticket.LeaseID = dl.c.leaseID
 			ticket.Started = dl.c.startAt
+			ticket.RootHeldSince = time.Time{}
+			for _, holder := range d.byRun {
+				if holder == dl.c || holder.role != roleHolder || holder.pid != dl.c.pid {
+					continue
+				}
+				other := d.admissionTickets[holder.ticketID]
+				if other == nil || other.Input.ProcessBirth != ticket.Input.ProcessBirth {
+					continue
+				}
+				if since := other.rootHeldSince(holder.startAt); since.Before(ticket.rootHeldSince(ticket.Started)) {
+					ticket.RootHeldSince = since
+				}
+			}
 		case *wingwire.Queued:
 			if ticket.Result.State == "cancelled" || ticket.Result.State == "evicted" {
 				continue
@@ -230,14 +258,9 @@ func (d *Daemon) commitAdmissionLocked() error {
 	for _, ticket := range d.admissionTickets {
 		ticket.Result.Revision = d.admissionRevision
 	}
-	data, err := d.admissionPayloadLocked()
-	if err == nil && d.admissionStore != nil {
-		err = d.admissionStore.SaveMachineAdmission(d.admissionContext, data)
+	if err := d.saveAdmissionStateLocked(); err != nil {
+		return err
 	}
-	if err != nil {
-		return d.rollbackAdmissionLocked(fmt.Errorf("wingd: commit machine admission: %w", err))
-	}
-	d.admissionCommitted = data
 	for _, record := range d.admissionJournal {
 		d.journal.Enqueue(record)
 	}
@@ -247,5 +270,17 @@ func (d *Daemon) commitAdmissionLocked() error {
 		close(d.admissionChanged)
 	}
 	d.admissionChanged = make(chan struct{})
+	return nil
+}
+
+func (d *Daemon) saveAdmissionStateLocked() error {
+	data, err := d.admissionPayloadLocked()
+	if err == nil && d.admissionStore != nil {
+		err = d.admissionStore.SaveMachineAdmission(d.admissionContext, data)
+	}
+	if err != nil {
+		return d.rollbackAdmissionLocked(fmt.Errorf("wingd: commit machine admission: %w", err))
+	}
+	d.admissionCommitted = data
 	return nil
 }

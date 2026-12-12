@@ -17,7 +17,7 @@ func TestLeaseTrackProcessSendsTheChildProcessIdentity(t *testing.T) {
 	}
 	for route, track := range map[string]func(*Lease) error{
 		"process": func(l *Lease) error { return l.TrackProcess(t.Context(), os.Getpid()) },
-		"command": func(l *Lease) error { return l.TrackCommand(t.Context(), os.Getpid(), birth) },
+		"command": func(l *Lease) error { return l.TrackCommand(t.Context(), os.Getpid(), birth, false) },
 	} {
 		t.Run(route, func(t *testing.T) {
 			home := shortHome(t)

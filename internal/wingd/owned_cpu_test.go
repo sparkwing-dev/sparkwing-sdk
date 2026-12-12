@@ -224,7 +224,8 @@ func TestOwnedCPU_ReholdingATreeAfterAnIdleStretchChargesItNothingForTheGap(t *t
 	processes := process(50)
 	_, next := ownedCPUByRoot(
 		map[processIdentity]cpuSample{identity: {cpuSeconds: 40, at: firstAt}},
-		processes, ownedProcessOwners(held, processes), held, firstAt, firstAt, releasedAt, 8)
+		processes, ownedProcessOwners(held, processes), held, firstAt, firstAt, releasedAt, 8,
+	)
 	sampler.last, sampler.lastAt, sampler.seenSince = next, releasedAt, firstAt
 
 	sampler.forgetSamples(reheldAt)
@@ -239,7 +240,8 @@ func TestOwnedCPU_ReholdingATreeAfterAnIdleStretchChargesItNothingForTheGap(t *t
 	rehold := []OwnedRoot{{PID: 10, HeldSince: reheldAt.Add(time.Second)}}
 	byRoot, _ := ownedCPUByRoot(
 		sampler.last, processes, ownedProcessOwners(rehold, processes), rehold,
-		sampler.lastAt, sampler.seenSince, reheldNow, cores)
+		sampler.lastAt, sampler.seenSince, reheldNow, cores,
+	)
 
 	if figure, reported := byRoot[10]; reported {
 		t.Fatalf("re-held tree was charged %v cores; want no figure, because the daemon watched none of the hour that CPU ran in",
@@ -288,12 +290,14 @@ func TestOwnedCPU_ReleasingOneOfTwoRootsLeavesTheOtherMeasurable(t *testing.T) {
 			kept:     {cpuSeconds: 0, at: firstAt},
 			released: {cpuSeconds: 0, at: firstAt},
 		},
-		processes, ownedProcessOwners(both, processes), both, firstAt, firstAt, secondAt, 8)
+		processes, ownedProcessOwners(both, processes), both, firstAt, firstAt, secondAt, 8,
+	)
 
 	processes = table(20, 90)
 	_, afterRelease := ownedCPUByRoot(
 		afterBoth, processes, ownedProcessOwners(onlyKept, processes),
-		onlyKept, secondAt, secondAt, thirdAt, 8)
+		onlyKept, secondAt, secondAt, thirdAt, 8,
+	)
 
 	processes = table(30, 90)
 	rehold := []OwnedRoot{
@@ -303,7 +307,8 @@ func TestOwnedCPU_ReleasingOneOfTwoRootsLeavesTheOtherMeasurable(t *testing.T) {
 	byRoot, _ := ownedCPUByRoot(
 		afterRelease, processes, ownedProcessOwners(rehold, processes), rehold,
 		thirdAt,
-		thirdAt, thirdAt.Add(10*time.Second), 8)
+		thirdAt, thirdAt.Add(10*time.Second), 8,
+	)
 
 	figure, reported := byRoot[20]
 	if !reported || figure != 0 {
@@ -319,7 +324,8 @@ func TestOwnedCPU_ARootFirstSeenWithNoReadingBehindItGetsNoFigure(t *testing.T) 
 	held := []OwnedRoot{{PID: 10, HeldSince: now.Add(-time.Hour)}}
 
 	byRoot, _ := ownedCPUByRoot(
-		nil, processes, ownedProcessOwners(held, processes), held, time.Time{}, time.Time{}, now, 8)
+		nil, processes, ownedProcessOwners(held, processes), held, time.Time{}, time.Time{}, now, 8,
+	)
 
 	if figure, reported := byRoot[10]; reported {
 		t.Fatalf("root reported %v cores against no previous reading; want no figure, because the counter says nothing about when that CPU ran",
@@ -343,7 +349,8 @@ func TestOwnedProcSampler_AReadingWithNothingHeldEndsTheWindow(t *testing.T) {
 	byRoot, _ := ownedCPUByRoot(
 		sampler.last, processes, ownedProcessOwners(rehold, processes), rehold,
 		sampler.lastAt,
-		sampler.lastAt, time.Now().Add(10*time.Second), 8)
+		sampler.lastAt, time.Now().Add(10*time.Second), 8,
+	)
 
 	if figure, reported := byRoot[10]; reported {
 		t.Fatalf("re-held tree was charged %v cores; want no figure, because the reading with nothing held ended the window that CPU ran in",
@@ -652,4 +659,12 @@ func TestProcessStartFromUptime_RefusesAnUptimeTooWideToKeepAMonotonicReading(t 
 		t.Fatalf("process dated %v; want no date: no machine reports an uptime this wide, and the two dating paths answer the same way so neither grows a case the other lacks",
 			started)
 	}
+}
+
+func sumOwnedCPU(byRoot map[int]float64) float64 {
+	var total float64
+	for _, fraction := range byRoot {
+		total += fraction
+	}
+	return total
 }

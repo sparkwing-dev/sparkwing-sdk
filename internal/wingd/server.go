@@ -24,6 +24,8 @@ import (
 const maxCancelledRunTombstones = 4096
 
 type Daemon struct {
+	commandExits      []commandCPUReading
+	sampleMu          sync.Mutex
 	admissionRevision uint64
 	cfg               Config
 	layout            layout

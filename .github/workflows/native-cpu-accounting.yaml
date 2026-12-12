@@ -1,0 +1,37 @@
+name: Native CPU accounting
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/native-cpu-accounting.yaml
+      - go.mod
+      - go.sum
+      - internal/admission/**
+      - internal/nodehost/**
+      - internal/procgroup/**
+      - internal/wingd/**
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.27.5"
+      - name: Exercise the kernel and the admission ledger
+        run: >-
+          go test -count=1 -run 'Test.*(CPUInterval|MachCPU|OwnedCPU|AdmissionCharges|Headroom|CapacityRefresh|HostRunCommand|CommandResultPrecedes|DeferredCommandReaps|WaitForExitCode)'
+          ./internal/wingd ./internal/nodehost ./internal/procgroup
+      - name: Verify admission and lease handling
+        run: go test -count=1 ./internal/admission ./internal/wingd/client
