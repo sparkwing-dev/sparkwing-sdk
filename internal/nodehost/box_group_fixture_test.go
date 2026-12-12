@@ -57,21 +57,23 @@ func CheckBoxGroupHandoff(t *testing.T, host func(context.Context, func(context.
 		if err != nil {
 			return err
 		}
-		poll := time.NewTicker(20 * time.Millisecond)
-		defer poll.Stop()
 		for {
+			watch := first.Store.WatchRun(first.Tenant.Team(), first.Input.RunID)
 			_, err := second.Store.AsOperator().ClaimUnit(ctx, demand)
-			if err == nil {
-				break
+			if errors.Is(err, store.ErrNotFound) {
+				select {
+				case <-watch.Run:
+					watch.Release()
+					continue
+				case <-ctx.Done():
+					err = context.Cause(ctx)
+				}
 			}
-			if !errors.Is(err, store.ErrNotFound) {
+			watch.Release()
+			if err != nil {
 				return err
 			}
-			select {
-			case <-poll.C:
-			case <-ctx.Done():
-				return context.Cause(ctx)
-			}
+			break
 		}
 		row, err := second.Tenant.ReadNode(ctx, nextRef)
 		if err != nil {
