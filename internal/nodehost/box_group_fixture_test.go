@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sparkwing-dev/sparkwing/internal/capability"
 	"github.com/sparkwing-dev/sparkwing/internal/runspec"
 	"github.com/sparkwing-dev/sparkwing/internal/runstate"
 	"github.com/sparkwing-dev/sparkwing/internal/store"
+	"github.com/sparkwing-dev/sparkwing/internal/store/teststore"
 )
 
 // CheckBoxGroupHandoff exercises the store and start gate with contexts supplied by the runner loop.
@@ -17,7 +19,8 @@ func CheckBoxGroupHandoff(t *testing.T, host func(context.Context, func(context.
 	t.Helper()
 	plan := capacityPlan("queue", 0, "job")
 	plan.Jobs[0].Concurrency[0].Scope = new("box")
-	first := newStoreHostFixture(t, plan)
+	now := time.Now()
+	first := newStoreHostFixture(t, plan, teststore.WithClock(func() time.Time { return now }))
 	plan = capacityPlan("queue", 0, "previous", "next")
 	for i := range plan.Jobs {
 		plan.Jobs[i].Concurrency[0].Scope = new("box")
@@ -32,6 +35,12 @@ func CheckBoxGroupHandoff(t *testing.T, host func(context.Context, func(context.
 	if permit, err := gate.claimPermit(t.Context(), previous, nil); err != nil || permit.Kind != runstate.AcquireGranted {
 		t.Fatalf("initial holder: permit=%+v error=%v", permit, err)
 	}
+	previousRef := runspec.NodeRef{RunID: runspec.RunID(second.Input.RunID), NodeID: "previous"}
+	actor := executorActor(previous)
+	started, err := second.State.TransitionNode(t.Context(), store.StartNode{Ref: previousRef, Actor: actor, SourceAttempt: &previous.Attempt})
+	if err != nil {
+		t.Fatal(err)
+	}
 	nextRef := runspec.NodeRef{RunID: runspec.RunID(second.Input.RunID), NodeID: "next"}
 	demand := store.UnitDemand{CapabilityPrefix: second.Control.CapabilityPrefix, Target: &store.UnitRef{Kind: capability.UnitNode, RunID: nextRef.RunID, NodeID: nextRef.NodeID}}
 	if _, err := second.Store.AsOperator().ClaimUnit(t.Context(), demand); !errors.Is(err, store.ErrNotFound) {
@@ -44,7 +53,8 @@ func CheckBoxGroupHandoff(t *testing.T, host func(context.Context, func(context.
 		})
 	}
 	runSecond := func(ctx context.Context) error {
-		if err := second.report(ctx, previous, runstate.NodeSuccess); err != nil {
+		_, err := second.State.TransitionNode(ctx, store.ReportNode{Ref: previousRef, Actor: actor, SourceAttempt: &started.Attempt, Outcome: runstate.NodeSuccess, Result: &runstate.NodeResult{Outcome: runstate.NodeSuccess}})
+		if err != nil {
 			return err
 		}
 		poll := time.NewTicker(20 * time.Millisecond)
@@ -73,17 +83,19 @@ func CheckBoxGroupHandoff(t *testing.T, host func(context.Context, func(context.
 		}
 		return second.report(ctx, next, runstate.NodeSuccess)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	if err := host(ctx, resumeFirst, runSecond); err != nil {
-		group, readErr := first.Tenant.GetConcurrencyState(t.Context(), fixtureJobCapacityKey("db", "box", "", first.Input.GrantedRunner.Name))
-		if readErr != nil {
-			t.Fatal(readErr)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		if err := host(ctx, resumeFirst, runSecond); err != nil {
+			group, readErr := first.Tenant.GetConcurrencyState(t.Context(), fixtureJobCapacityKey("db", "box", "", first.Input.GrantedRunner.Name))
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			t.Fatalf("previous=%s, first holds group=%t attempt=%d, next attempt=%d, runner: %v",
+				capacityRow(t, second, "previous").Outcome, len(group.Holders) == 1 && group.Holders[0].RunID == first.Input.RunID,
+				capacityRow(t, first, "job").Attempt, capacityRow(t, second, "next").Attempt, err)
 		}
-		t.Fatalf("previous=%s, first holds group=%t attempt=%d, next attempt=%d, runner: %v",
-			capacityRow(t, second, "previous").Outcome, len(group.Holders) == 1 && group.Holders[0].RunID == first.Input.RunID,
-			capacityRow(t, first, "job").Attempt, capacityRow(t, second, "next").Attempt, err)
-	}
+	})
 	returned := capacityRow(t, first, "job")
 	if returned.Attempt != 0 || returned.ClaimedBy != "" || returned.Outcome != "" || returned.ReadyAt == nil || ready == nil || !returned.ReadyAt.Equal(*ready) {
 		t.Fatalf("unstarted job lost its readiness or retained its claim: %+v", returned)

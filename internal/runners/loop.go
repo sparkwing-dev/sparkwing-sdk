@@ -344,6 +344,27 @@ func (l *Loop) run(ctx context.Context) (policyErr, runErr error) {
 				default:
 				}
 			}
+			tryResume := func() bool {
+				// A sibling can hold slotMu while waiting for this same inventory.
+				if !slotMu.TryLock() {
+					return false
+				}
+				defer slotMu.Unlock()
+				if finished {
+					return false
+				}
+				if release != nil {
+					return true
+				}
+				select {
+				case slots <- struct{}{}:
+					release = hold(func() { <-slots })
+					changed()
+					return true
+				default:
+					return false
+				}
+			}
 			hostCtx = nodehost.WithAwaitSlot(hostCtx, func() func(context.Context) {
 				slotMu.Lock()
 				if release != nil {
@@ -365,7 +386,7 @@ func (l *Loop) run(ctx context.Context) (policyErr, runErr error) {
 					changed()
 				}
 			})
-			hostCtx = nodehost.WithAdmissionWait(hostCtx, func() (func(context.Context), func()) {
+			hostCtx = nodehost.WithAdmissionWait(hostCtx, func() (nodehost.ResumeAdmission, func()) {
 				select {
 				case admissionWaiters <- struct{}{}:
 				default:
@@ -376,7 +397,19 @@ func (l *Loop) run(ctx context.Context) (policyErr, runErr error) {
 				stop := func() {
 					once.Do(func() { <-admissionWaiters; changed() })
 				}
-				return func(ctx context.Context) { resume(ctx); stop() }, stop
+				return func(ctx context.Context) (bool, func(context.Context)) {
+					defer stop()
+					if ctx.Err() != nil {
+						return false, nil
+					}
+					if tryResume() {
+						return true, nil
+					}
+					if isOwner {
+						return false, resume
+					}
+					return false, nil
+				}, stop
 			})
 			if unit.Unit == capability.UnitTrigger {
 				slog.InfoContext(hostCtx, "runner claimed run", "run_id", unit.RunID)

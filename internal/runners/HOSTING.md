@@ -43,8 +43,11 @@ bound of the same size, because their hosting waits for jobs to finish. Claims
 offer only kinds with available capacity. A full job pool leaves trigger claims
 eligible whenever an owner slot is available.
 Jobs queued for concurrency admission and child awaits release their runner
-slots so waiting siblings cannot starve child planning. A returning wait
-reacquires its slot before source preparation or SDK execution continues.
+slots so waiting siblings cannot starve child planning. After a group grant,
+the runner resumes the job if its slot is available. If another award took
+the slot, the runner returns the unstarted claim and its group permit together.
+A run owner can then wait for its slot while other jobs use the group. Child
+awaits still reacquire their slot before SDK execution continues.
 Claim selection leaves jobs unclaimed while their queue-policy groups have no
 capacity. It reuses admission's scoped keys, weighted budgets and FIFO checks;
 selection reserves no group and retries against current state on every poll.

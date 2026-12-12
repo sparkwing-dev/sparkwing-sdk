@@ -220,7 +220,7 @@ func TestAdmissionRaceOverflowReturnsTheUnstartedClaim(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		ctx = WithAdmissionWait(ctx, func() (func(context.Context), func()) {
+		ctx = WithAdmissionWait(ctx, func() (ResumeAdmission, func()) {
 			return nil, func() {}
 		})
 		err := gate.claimedNode(ctx, NodeInput{Accepted: accepted, NodeID: string(row.Ref.NodeID), Generation: row.Generation}, nil, func(context.Context) error {
@@ -246,7 +246,7 @@ func TestAdmissionRaceReturnsToStoreAndAdmitsAfterCapacityFrees(t *testing.T) {
 	before := capacityRow(t, f, "race")
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	ctx = WithAdmissionWait(ctx, func() (func(context.Context), func()) { return nil, func() {} })
+	ctx = WithAdmissionWait(ctx, func() (ResumeAdmission, func()) { return nil, func() {} })
 	gate := ComposeStartGate(f.Tenant, nil, false)
 	if err := gate.claimedNode(ctx, loser, nil, func(context.Context) error { t.Error("race loser ran without capacity"); return nil }); err != nil {
 		t.Fatal(err)
@@ -280,9 +280,9 @@ func TestAdmissionRaceSuspendsThenReacquiresAfterCapacityFrees(t *testing.T) {
 		t.Fatalf("capacity race setup: %+v %v", response, err)
 	}
 	suspended, resumed := false, false
-	ctx := WithAdmissionWait(t.Context(), func() (func(context.Context), func()) {
+	ctx := WithAdmissionWait(t.Context(), func() (ResumeAdmission, func()) {
 		suspended = true
-		return func(context.Context) { resumed = true }, func() {}
+		return func(context.Context) (bool, func(context.Context)) { resumed = true; return true, nil }, func() {}
 	})
 	gate := ComposeStartGate(f.Tenant, nil, false)
 	gate.Queued = func(ctx context.Context, _ runspec.NodeRef, _ runstate.AcquireSlotResponse) error {
@@ -301,4 +301,43 @@ func TestAdmissionRaceSuspendsThenReacquiresAfterCapacityFrees(t *testing.T) {
 	}); err != nil || !ran {
 		t.Fatalf("race did not admit after capacity freed: ran=%t error=%v", ran, err)
 	}
+}
+
+func TestReturnedClaimWaitsWithItsOwnerLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate, probe, accepted, row := capacityFixture(t)
+		probe.admit = func(context.Context) (runstate.AcquireSlotResponse, error) {
+			if len(probe.bindings) == 1 {
+				return runstate.AcquireSlotResponse{Kind: runstate.AcquireQueued}, nil
+			}
+			return runstate.AcquireSlotResponse{Kind: runstate.AcquireGranted}, nil
+		}
+		owner, stopOwner := context.WithCancel(t.Context())
+		defer stopOwner()
+		claim, stopClaim := context.WithCancel(context.WithValue(owner, ownerSlotLifetimeKey{}, owner))
+		defer stopClaim()
+		waited := false
+		ctx := WithAdmissionWait(claim, func() (ResumeAdmission, func()) {
+			return func(context.Context) (bool, func(context.Context)) {
+				return false, func(slot context.Context) {
+					waited = true
+					stopClaim()
+					if probe.relinquished != 1 || slot.Err() != nil {
+						t.Fatal("owner lost its wait when its returned claim ended")
+					}
+					stopOwner()
+					if slot.Err() != context.Canceled {
+						t.Fatal("slot wait outlived its owner")
+					}
+				}
+			}, func() {}
+		})
+		err := gate.claimedNode(ctx, NodeInput{Accepted: accepted, NodeID: string(row.Ref.NodeID), Generation: row.Generation}, nil, func(context.Context) error {
+			t.Fatal("returned claim executed")
+			return nil
+		})
+		if err != nil || !waited {
+			t.Fatalf("returned claim: waited=%t error=%v", waited, err)
+		}
+	})
 }
