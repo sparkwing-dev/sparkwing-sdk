@@ -42,16 +42,20 @@ runs execute in-process through the native owner, as a Cloud plan pod does.
 bound of the same size, because their hosting waits for jobs to finish. Claims
 offer only kinds with available capacity. A full job pool leaves trigger claims
 eligible whenever an owner slot is available.
-Jobs queued for concurrency admission and child awaits release their runner
-slots so waiting siblings cannot starve child planning. A returning wait
-reacquires its slot before source preparation or SDK execution continues.
+A job waiting for a group releases its runner slot. A directly claimed job uses
+a work slot. A job hosted by a trigger shares the run's owner slot. On a group
+grant the runner tries to reacquire its slot immediately. If another award holds
+the slot or a sibling is reacquiring it, the runner returns the job claim and
+group permit to the store. The direct job host then exits. A run owner waits for its
+slot until inventory is available or the run is cancelled. Child awaits also
+release their slot and reacquire it before SDK execution continues.
 Claim selection leaves jobs unclaimed while their queue-policy groups have no
 capacity. It reuses admission's scoped keys, weighted budgets and FIFO checks;
 selection reserves no group and retries against current state on every poll.
 Timed groups persist the first skipped wait under the same claim authorization
 and work fences. A poll or reconciliation settles an expired unclaimed job with
-`queue_timeout`. The deadline continues into `MayStart`; a successful grant ends
-that initial wait.
+`queue_timeout`. A live grant remains valid past the deadline. Returning an
+unstarted grant preserves the original queue deadline.
 At most `MaxConcurrent` admission race waiters suspend inventory per runner.
 Further race losers return their unstarted claims through `RelinquishStart`.
 Plan, eval and runnable child jobs keep their own work inventory. Queued

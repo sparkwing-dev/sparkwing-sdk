@@ -274,9 +274,6 @@ func (t *Tenant) admitWorkTx(ctx context.Context, tx *storeTx, binding runstate.
 	} else if result.Kind == runstate.AcquireGranted || result.Kind == runstate.AcquireCancellingOthers {
 		if binding.NodeID != "" {
 			tx.noteRunChange(t.team, binding.RunID)
-			if _, err := tx.execContext(ctx, `UPDATE nodes SET group_wait_started_at=NULL WHERE team=? AND run_id=? AND node_id=?`, t.team, binding.RunID, binding.NodeID); err != nil {
-				return result, err
-			}
 		}
 		if _, err := tx.execContext(ctx, `UPDATE admission_work SET granted=1 WHERE team=? AND run_id=? AND node_id=?`, t.team, binding.RunID, binding.NodeID); err != nil {
 			return result, err

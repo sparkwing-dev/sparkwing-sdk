@@ -1514,8 +1514,11 @@ func TestLoopBoundsQueuedFanoutAndKeepsChildPlanningLive(t *testing.T) {
 				defer func() { suspended.Add(-1); stop() }()
 				select {
 				case group <- struct{}{}:
-					resume(ctx)
+					_, afterRelease := resume(ctx)
 					<-group
+					if afterRelease != nil {
+						afterRelease(ctx)
+					}
 				case <-ctx.Done():
 				}
 				return nil

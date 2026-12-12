@@ -30,7 +30,7 @@ func TestLateDiagnosticCannotStealDetachedSegment(t *testing.T) {
 				input := storedExecutionInput(t, f, &ClaimedNodeHost{})
 				ref := runspec.NodeRef{RunID: runspec.RunID(input.Accepted.RunID), NodeID: "job"}
 				actor := executorActor(input)
-				if granted, err := awaitStart(t.Context(), f.Tenant, runstate.CapacityBinding{RunID: string(ref.RunID), NodeID: "job", Generation: int64(actor.Generation)}, actor, nil); err != nil || granted.Kind != runstate.AcquireGranted {
+				if granted, _, err := awaitStart(t.Context(), f.Tenant, runstate.CapacityBinding{RunID: string(ref.RunID), NodeID: "job", Generation: int64(actor.Generation)}, actor, nil); err != nil || granted.Kind != runstate.AcquireGranted {
 					t.Fatal(err)
 				}
 				started, err := f.Tenant.TransitionNode(t.Context(), store.StartNode{Ref: ref, Actor: actor, SourceAttempt: &input.Attempt})

@@ -177,6 +177,13 @@ func TestPreAwardGroupGrantSurvivesItsOldWaitDeadline(t *testing.T) {
 			t.Fatalf("grant expired at %v: %+v %v", elapsed, response, err)
 		}
 	}
+	if err := f.tenant.RelinquishStart(t.Context(), binding, actor); err != nil {
+		t.Fatal(err)
+	}
+	result, err = f.tenant.ReconcileNode(t.Context(), request)
+	if err != nil || result.Kind != runstate.KeepTerminal || result.Node.FailureReason != store.FailureQueueTimeout || result.Node.Attempt != 0 {
+		t.Fatalf("returned grant after its original deadline: kind=%s reason=%s attempt=%d error=%v", result.Kind, result.Node.FailureReason, result.Node.Attempt, err)
+	}
 }
 
 func TestMaterializeOnlyReconcileExpiresAGroupWait(t *testing.T) {
