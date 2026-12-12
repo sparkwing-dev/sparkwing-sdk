@@ -40,7 +40,7 @@ func TestSweepRecoversExpiredRunWhileAnotherJobRenews(t *testing.T) {
 	}
 
 	synctest.Test(t, func(t *testing.T) {
-		time.Sleep(now.Sub(time.Now()))
+		time.Sleep(time.Until(*now))
 		originalClock := s.clock
 		s.clock = time.Now
 		defer func() { s.clock = originalClock }()
