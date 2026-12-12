@@ -345,7 +345,7 @@ func (l *Loop) run(ctx context.Context) (policyErr, runErr error) {
 				}
 			}
 			tryResume := func() bool {
-				// A sibling can hold slotMu while waiting for this same inventory.
+				// safety: a sibling can hold slotMu while waiting for this same inventory.
 				if !slotMu.TryLock() {
 					return false
 				}

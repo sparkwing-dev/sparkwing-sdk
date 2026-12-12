@@ -44,7 +44,7 @@ func CheckBoxGroupHandoff(t *testing.T, host func(context.Context, func(context.
 	nextRef := runspec.NodeRef{RunID: runspec.RunID(second.Input.RunID), NodeID: "next"}
 	demand := store.UnitDemand{CapabilityPrefix: second.Control.CapabilityPrefix, Target: &store.UnitRef{Kind: capability.UnitNode, RunID: nextRef.RunID, NodeID: nextRef.NodeID}}
 	if _, err := second.Store.AsOperator().ClaimUnit(t.Context(), demand); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("next job was eligible while previous held the group: %v", err)
+		t.Fatalf("claim next job while previous holds the group: got %v, want ErrNotFound", err)
 	}
 	ready := capacityRow(t, first, "job").ReadyAt
 	resumeFirst := func(ctx context.Context) error {

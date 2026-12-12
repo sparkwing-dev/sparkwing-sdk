@@ -64,7 +64,7 @@ func (h *OwnerHost) schedule(parent context.Context, input RunInput, accepted Ac
 		return RunCompletion{}, err
 	}
 	ctx, cancel := context.WithCancelCause(parent)
-	// Returning a job can end its node lease while the run is still waiting for its slot.
+	// safety: returning a job can end its node lease while the run is still waiting for its slot.
 	ctx = context.WithValue(ctx, ownerSlotLifetimeKey{}, ctx)
 	var workers sync.WaitGroup
 	defer func() { cancel(context.Canceled); workers.Wait() }()

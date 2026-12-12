@@ -15,8 +15,8 @@ type admissionWaitKey struct{}
 
 type ownerSlotLifetimeKey struct{}
 
-// ResumeAdmission tries to reclaim runner inventory for a group grant. On a
-// miss, a run owner can wait for its slot after the store releases the award.
+// ResumeAdmission reports whether the job reacquired its runner slot. On a miss,
+// return the unstarted claim before calling afterRelease with the owner's context, if provided.
 type ResumeAdmission func(context.Context) (acquired bool, afterRelease func(context.Context))
 
 // WithAdmissionWait installs runner inventory accounting for queued admission.
