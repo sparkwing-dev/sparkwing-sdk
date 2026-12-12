@@ -195,47 +195,66 @@ func TestCPUIntervalRegistrationAndExit(t *testing.T) {
 	}
 }
 
-func TestCPUIntervalExitReportedAfterEndpoint(t *testing.T) {
-	d := newHTTPAdmissionTest(t, &admissionMemoryStore{})
-	p := &platformSampler{}
-	holder, worker := newIntervalWorker(t), newIntervalWorker(t)
-	in := admissionTestInput(t, "holder", .25)
-	in.RootPID, in.Request.PID, in.ProcessBirth = holder.cmd.Process.Pid, holder.cmd.Process.Pid, holder.birth
-	grant := admissionResponse(t, admissionHTTPCall(t, d, http.MethodPost, "/requests", in))
-	report := func(done bool) {
-		admissionResponse(t, admissionHTTPCall(t, d, http.MethodPost, "/requests/"+grant.ID+"/command", map[string]any{"pid": worker.cmd.Process.Pid, "process_birth": worker.birth, "finished": done}))
-	}
-	report(false)
-	poll := func(collect func() (processCensus, bool)) float64 {
-		t.Helper()
-		st, _, _, err := d.sampleNativeInterval(p, 2, collect)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return st.ownedBusyCores * st.CPUWindowEnd.Sub(st.CPUWindowStart).Seconds()
-	}
-	poll(readProcessCensus)
-	baseline := p.previous[worker.cmd.Process.Pid].cpuSeconds
-	waitCPUInterval(t, p)
-	first := poll(func() (processCensus, bool) {
-		table, ok := readProcessCensus()
-		worker.send(t, "burn")
-		worker.expect(t, "done")
-		worker.send(t, "exit")
-		if err := procgroup.WaitForExit(worker.cmd.Process.Pid); err != nil {
-			t.Fatal(err)
-		}
-		return table, ok
-	})
-	report(true)
-	if err := worker.cmd.Wait(); err != nil {
-		t.Fatal(err)
-	}
-	want := (worker.cmd.ProcessState.UserTime() + worker.cmd.ProcessState.SystemTime()).Seconds() - baseline
-	waitCPUInterval(t, p)
-	next := poll(readProcessCensus)
-	if want < .04 || math.Abs(first-want) > .035 || next > .035 {
-		t.Fatalf("kernel %.4fs; exit window %.4fs, following window %.4fs", want, first, next)
+func TestCPUIntervalSharedRootExit(t *testing.T) {
+	for _, reportBeforeSample := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reportedBeforeSample=%t", reportBeforeSample), func(t *testing.T) {
+			d := newHTTPAdmissionTest(t, &admissionMemoryStore{})
+			p := &platformSampler{}
+			holder, worker := newIntervalWorker(t), newIntervalWorker(t)
+			in := admissionTestInput(t, "holder", .25)
+			in.RootPID, in.Request.PID, in.ProcessBirth = holder.cmd.Process.Pid, holder.cmd.Process.Pid, holder.birth
+			admissionResponse(t, admissionHTTPCall(t, d, http.MethodPost, "/requests", in))
+			shared := admissionTestInput(t, "shared-root", .25)
+			shared.RootPID, shared.Request.PID, shared.ProcessBirth = in.RootPID, in.Request.PID, in.ProcessBirth
+			grant := admissionResponse(t, admissionHTTPCall(t, d, http.MethodPost, "/requests", shared))
+			report := func(done bool) {
+				admissionResponse(t, admissionHTTPCall(t, d, http.MethodPost, "/requests/"+grant.ID+"/command", map[string]any{"pid": worker.cmd.Process.Pid, "process_birth": worker.birth, "finished": done}))
+			}
+			report(false)
+			poll := func(collect func() (processCensus, bool)) float64 {
+				t.Helper()
+				st, _, _, err := d.sampleNativeInterval(p, 2, collect)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return st.ownedBusyCores * st.CPUWindowEnd.Sub(st.CPUWindowStart).Seconds()
+			}
+			poll(readProcessCensus)
+			baseline := p.previous[worker.cmd.Process.Pid].cpuSeconds
+			waitCPUInterval(t, p)
+			reap := func() {
+				report(true)
+				if err := worker.cmd.Wait(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first := poll(func() (processCensus, bool) {
+				table, ok := readProcessCensus()
+				worker.send(t, "burn")
+				worker.expect(t, "done")
+				worker.send(t, "exit")
+				if err := procgroup.WaitForExit(worker.cmd.Process.Pid); err != nil {
+					t.Fatal(err)
+				}
+				if reportBeforeSample {
+					reap()
+				}
+				return table, ok
+			})
+			if !reportBeforeSample {
+				reap()
+			}
+			d.measurementSample()
+			if len(d.admissionTickets[grant.ID].Commands) != 0 {
+				t.Fatal("reaped command remained registered on a shared root")
+			}
+			want := (worker.cmd.ProcessState.UserTime() + worker.cmd.ProcessState.SystemTime()).Seconds() - baseline
+			waitCPUInterval(t, p)
+			next := poll(readProcessCensus)
+			if want < .04 || math.Abs(first-want) > .035 || next > .035 {
+				t.Fatalf("kernel %.4fs; exit window %.4fs, following window %.4fs", want, first, next)
+			}
+		})
 	}
 }
 

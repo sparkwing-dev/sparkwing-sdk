@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-
 	"os"
 	"runtime"
 	"strconv"
@@ -330,6 +329,7 @@ func linuxUptime() float64 {
 	}
 	return seconds
 }
+
 func inspectCommandCPU(pid int, token string, phase commandPhase) (commandCPUReading, error) {
 	terminal := phase == commandFinished
 

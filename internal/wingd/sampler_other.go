@@ -18,8 +18,9 @@ func (p *procSampler) sampleMany([]int, map[int][]int) map[int]ProcUsage { retur
 func (s *ownedProcSampler) sampleOwned([]OwnedRoot, float64) (map[int]float64, bool) {
 	return nil, false
 }
+
 func inspectCommandCPU(int, string, commandPhase) (commandCPUReading, error) {
-	return commandCPUReading{}, errors.New("command command CPU unavailable")
+	return commandCPUReading{}, errors.New("command CPU unavailable")
 }
 
 func readProcessCensus() (processCensus, bool) { return processCensus{}, false }

@@ -53,3 +53,35 @@ func TestCPUIntervalChildPredatingEnrollment(t *testing.T) {
 		}
 	}
 }
+
+func TestCPUIntervalQuotaBurst(t *testing.T) {
+	start := time.Unix(100, 0)
+	end := start.Add(40 * time.Millisecond)
+	prior := processCPUReading{owner: 17, ownerSince: start, startTicks: 99, cpuSeconds: 2.5}
+	current := prior
+	current.cpuSeconds += .03
+	by := intervalCPU(map[int]processCPUReading{17: prior}, map[int]processCPUReading{17: current}, nil, nil, start, end, .5)
+	if got := by[17] * end.Sub(start).Seconds(); math.Abs(got-.03) > 1e-8 {
+		t.Fatalf("credited %.4fs, want 0.0300s from the process counters", got)
+	}
+}
+
+func TestCPUIntervalFinalCounterTransfer(t *testing.T) {
+	start := time.Unix(100, 0)
+	enrollment := &commandCounters{At: start.Add(-time.Minute)}
+	parent := processCPUReading{owner: 10, startTicks: 5, ownerSince: enrollment.At}
+	child := processCPUReading{owner: 10, startTicks: 8, parentPID: 10, parentStartTicks: 5, ownerSince: enrollment.At, registrationAt: enrollment.At, cpuSeconds: 1}
+	for _, delay := range []time.Duration{-time.Millisecond, time.Millisecond} {
+		before := map[int]processCPUReading{10: parent, 12: child}
+		after := map[int]processCPUReading{10: parent, 12: child}
+		exit := commandCPUReading{PID: 12, Owner: 10, HeldSince: enrollment.At, StartTicks: 8, Finished: start.Add(delay), registered: enrollment, Seconds: 1.5}
+		end := start.Add(time.Second)
+		first := intervalCPU(before, after, nil, []commandCPUReading{exit}, start, end, 2)[10]
+		reaped := parent
+		reaped.reapedSeconds = 1.5
+		next := intervalCPU(after, map[int]processCPUReading{10: reaped}, nil, nil, end, end.Add(time.Second), 2)[10]
+		if first != .5 || next != 0 {
+			t.Fatalf("receipt at %v: credited %.3fs then %.3fs, want 0.5s then zero", delay, first, next)
+		}
+	}
+}

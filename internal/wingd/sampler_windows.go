@@ -275,6 +275,7 @@ func windowsProcessStart(now time.Time, startTicks uint64) time.Time {
 	}
 	return processStartFromCreation(now, time.Unix(0, filetime.Nanoseconds()))
 }
+
 func inspectCommandCPU(pid int, token string, phase commandPhase) (receipt commandCPUReading, err error) {
 	terminal := phase == commandFinished
 

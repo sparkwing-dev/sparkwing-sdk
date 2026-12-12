@@ -78,7 +78,8 @@ func TestOwnedCPU_AMeasuredTreeLosesItsFigureWhenAFirstSeenChildOverrunsTheCeili
 
 	byRoot, _ := ownedCPUByRoot(
 		previous, processes, ownedProcessOwners(held, processes), held,
-		previousAt, previousAt, now, 8)
+		previousAt, previousAt, now, 8,
+	)
 
 	if figure, reported := byRoot[10]; reported {
 		t.Fatalf("tree reports %v cores; want no figure at all: the root's own delta is measured, but a figure short by however much the child ran still subtracts from external, and admission grants against the difference",

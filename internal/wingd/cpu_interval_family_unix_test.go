@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/sparkwing-dev/sparkwing/internal/procenv"
@@ -22,10 +23,18 @@ func TestCPUIntervalReapedChildAfterRelease(t *testing.T) {
 	in.RootPID, in.Request.PID, in.ProcessBirth = holder.cmd.Process.Pid, holder.cmd.Process.Pid, holder.birth
 	held := admissionResponse(t, admissionHTTPCall(t, d, http.MethodPost, "/requests", in))
 	path := "/requests/" + held.ID
-	cmd := procenv.HostCommand("/bin/sh", "-c", `read start
+	cmd := procenv.HostCommand("/bin/sh", "-c", `sleep 600 &
+existing=$!
+echo ready
+read clean
+kill "$existing"
+wait "$existing"
+echo clean
+read start
 printf 'burn\nexit\n' | "$1" -test.run='^TestCPUIntervalWorker$' -- interval-worker >/dev/null || exit 1
 echo reaped
 read stop`, "sh", os.Args[0])
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +49,7 @@ read stop`, "sh", os.Args[0])
 	t.Cleanup(func() {
 		_ = stdin.Close()
 		if cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			_ = cmd.Wait()
 		}
 	})
@@ -52,7 +61,22 @@ read stop`, "sh", os.Args[0])
 	report := func(done bool) {
 		admissionResponse(t, admissionHTTPCall(t, d, http.MethodPost, path+"/command", map[string]any{"pid": pid, "process_birth": birth, "finished": done}))
 	}
+	out := bufio.NewReader(stdout)
+	expect := func(want string) {
+		t.Helper()
+		if line, err := out.ReadString('\n'); err != nil || strings.TrimSpace(line) != want {
+			t.Fatalf("wrapper %q, want %q: %v", line, want, err)
+		}
+	}
+	expect("ready")
 	report(false)
+	if !d.admissionTickets[held.ID].Commands[pid].Counters.FamilyUncertain {
+		t.Fatal("registration missed the existing child")
+	}
+	if _, err := fmt.Fprintln(stdin, "clean"); err != nil {
+		t.Fatal(err)
+	}
+	expect("clean")
 	p := &platformSampler{}
 	poll := func() (HostStat, float64) {
 		t.Helper()
@@ -67,9 +91,7 @@ read stop`, "sh", os.Args[0])
 	if _, err := fmt.Fprintln(stdin, "start"); err != nil {
 		t.Fatal(err)
 	}
-	if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || strings.TrimSpace(line) != "reaped" {
-		t.Fatalf("wrapper %q, %v", line, err)
-	}
+	expect("reaped")
 	if _, err := fmt.Fprintln(stdin, "stop"); err != nil {
 		t.Fatal(err)
 	}

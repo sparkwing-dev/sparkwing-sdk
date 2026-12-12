@@ -46,6 +46,8 @@ type processCPUReading struct {
 	ownerSince                      time.Time
 	cpuSeconds, reapedSeconds       float64
 	parentUncertain, reapsUncertain bool
+	familyBaseline                  bool
+	registrationAt                  time.Time
 }
 
 type processCensus struct {
@@ -54,7 +56,7 @@ type processCensus struct {
 
 // safety: ancestry spans multiple kernel reads. A changing link invalidates its
 // subtree's ancestry and its ancestors' reaped-child totals.
-func (c processCensus) assign(roots []OwnedRoot) {
+func (c processCensus) assign(roots []OwnedRoot, previous map[int]processCPUReading, scanStart time.Time) {
 	parents := make(map[int]int, len(c.rows))
 	uncertain := make(map[int]bool)
 	mark := func(tree map[int]processCPUReading, pid int, visited map[int]bool) {
@@ -64,7 +66,9 @@ func (c processCensus) assign(roots []OwnedRoot) {
 		}
 	}
 	moved, missing := make(map[int]bool), make(map[int]bool)
+	hasChildren := make(map[int]bool)
 	for pid, last := range c.after {
+		hasChildren[last.parentPID] = true
 		old := c.before[pid]
 		if old.startTicks != last.startTicks || old.parentPID != last.parentPID {
 			mark(c.after, last.parentPID, moved)
@@ -95,6 +99,7 @@ func (c processCensus) assign(roots []OwnedRoot) {
 	destinations := make(map[int]int)
 	since := make(map[int]time.Time)
 	enrolled := make(map[int]time.Time)
+	registrations := make(map[int]*commandCounters)
 	valid := func(pid int, token string) bool {
 		row, ok := c.rows[pid]
 		return ok && (token == "" || row.token == token)
@@ -110,6 +115,9 @@ func (c processCensus) assign(roots []OwnedRoot) {
 	for _, r := range roots {
 		for _, pid := range r.Members {
 			if valid(pid, r.Births[pid]) {
+				if b := r.registered[pid]; b != nil {
+					registrations[pid] = b
+				}
 				if _, primary := destinations[pid]; !primary {
 					anchors[pid] = struct{}{}
 					destinations[pid] = r.PID
@@ -129,6 +137,12 @@ func (c processCensus) assign(roots []OwnedRoot) {
 		row.anchorSince = enrolled[anchor]
 		row.ownerSince = since[row.owner]
 		row.reapsUncertain = row.reapsUncertain || uncertain[pid]
+		if b := registrations[pid]; b != nil {
+			row.registrationAt = b.At
+			prior := previous[pid]
+			row.familyBaseline = prior.startTicks == row.startTicks && prior.registrationAt.Equal(b.At) && prior.familyBaseline ||
+				!scanStart.Before(b.At) && !row.reapsUncertain && !hasChildren[pid]
+		}
 		c.rows[pid] = row
 	}
 }
@@ -158,7 +172,11 @@ func intervalCPU(before, after map[int]processCPUReading, roots []OwnedRoot, exi
 	}
 	c := reapCensus{live: after, final: make(map[processIdentity]commandCPUReading)}
 	for _, e := range exits {
-		if e.Finished.After(start) && !e.Finished.After(end) {
+		prior := before[e.PID]
+		// safety: a receipt delivered after the host endpoint can still settle
+		// an increment missing from the last reading of that registration.
+		sameRegistration := e.registered != nil && prior.startTicks == e.StartTicks && prior.registrationAt.Equal(e.registered.At)
+		if !e.Finished.After(end) && (e.Finished.After(start) || sameRegistration) {
 			c.final[processIdentity{e.PID, e.StartTicks}] = e
 		}
 	}
@@ -177,7 +195,9 @@ func intervalCPU(before, after map[int]processCPUReading, roots []OwnedRoot, exi
 		}
 		prior := before[pid]
 		same := prior.startTicks != 0 && prior.startTicks == row.startTicks
-		covered := same && prior.owner != 0 && prior.ownerSince.Equal(row.ownerSince) && prior.owner == row.owner && (row.parentPID == prior.parentPID && row.parentStartTicks == prior.parentStartTicks || registration != nil || pid == row.owner)
+		registeredBefore := registration != nil && same && prior.owner == row.owner && prior.registrationAt.Equal(registration.At)
+		heldThroughout := prior.ownerSince.Equal(row.ownerSince) || !row.ownerSince.IsZero() && !row.ownerSince.After(start)
+		covered := registeredBefore || same && prior.owner == row.owner && heldThroughout && (row.parentPID == prior.parentPID && row.parentStartTicks == prior.parentStartTicks || registration != nil || pid == row.owner)
 		enrolled := registration != nil && !registration.At.Before(start) && !registration.At.After(end)
 		newborn := !same && !row.earliestBirth.IsZero() && !row.earliestBirth.Before(start) && !row.earliestBirth.Before(row.anchorSince) && !row.earliestBirth.Before(row.ownerSince) && !row.earliestBirth.After(end)
 		// safety: a nested enrollment can change the nearest root while a stable ancestor
@@ -199,13 +219,14 @@ func intervalCPU(before, after map[int]processCPUReading, roots []OwnedRoot, exi
 			childFloor = max(childFloor, registration.Children)
 		}
 		self := row.cpuSeconds - selfFloor
-		if self < 0 || self > seconds*cores {
+		firstSight := !same && registration == nil
+		if self < 0 || firstSight && self > seconds*cores {
 			return
 		}
 		ownedSeconds := self
 		debit := debits[processIdentity{pid, row.startTicks}]
 		children := row.reapedSeconds - childFloor - debit.seconds - (unlinked - debit.unlinked)
-		if children > 0 && !debit.uncertain && !row.reapsUncertain && (!same || !prior.reapsUncertain) && (registration == nil || !registration.FamilyUncertain) && children+ownedSeconds <= seconds*cores {
+		if children > 0 && !debit.uncertain && !row.reapsUncertain && (!same || !prior.reapsUncertain) && (registration == nil || !registration.FamilyUncertain || registeredBefore && prior.familyBaseline) && (!firstSight || children+ownedSeconds <= seconds*cores) {
 			ownedSeconds += children
 		}
 		coresByRoot[row.owner] += ownedSeconds / seconds
@@ -221,9 +242,18 @@ func intervalCPU(before, after map[int]processCPUReading, roots []OwnedRoot, exi
 		row.birth, row.earliestBirth = e.Birth, e.Birth
 		row.owner, row.ownerSince = e.Owner, e.HeldSince
 		row.anchorSince = e.HeldSince
+		if e.registered != nil {
+			row.anchorSince = e.registered.At
+		}
 		row.cpuSeconds, row.reapedSeconds = e.Seconds, e.reapedSeconds
 		row.reapsUncertain = e.familyUncertain || after[id.pid].startTicks == id.startTicks && after[id.pid].reapsUncertain
 		credit(id.pid, row, e.registered, true)
+		if sampled := after[id.pid]; sampled.startTicks == id.startTicks {
+			// safety: when this child disappears its parent receives the full
+			// lifetime, including the increment settled by this receipt.
+			sampled.cpuSeconds, sampled.reapedSeconds = e.Seconds, e.reapedSeconds
+			after[id.pid] = sampled
+		}
 	}
 	return coresByRoot
 }
@@ -234,16 +264,12 @@ func (d *Daemon) sampleNativeInterval(p *platformSampler, cores float64, collect
 		return stat, nil, false, err
 	}
 	scanStart := time.Now()
-	initial := d.holderSample()
 	census, read := collect()
-	if read {
-		census.refreshRegistrations(initial, time.Time{})
-	}
 	// safety: registration and exit handlers must agree on which side of this host reading they committed.
 	d.mu.Lock()
 	roots := d.holderSampleLocked()
 	if read {
-		census.refreshRegistrations(roots, scanStart)
+		census.refreshRegistrations(roots)
 	}
 	stat.BusyCores, stat.CPUMeasured = p.cpu.busyCores(stat.TotalCores)
 	end := time.Now()
@@ -257,7 +283,7 @@ func (d *Daemon) sampleNativeInterval(p *platformSampler, cores float64, collect
 	d.commandExits = nil
 	d.mu.Unlock()
 	stat.CPUWindowStart, stat.CPUWindowEnd = start, end
-	census.assign(roots)
+	census.assign(roots, p.previous, scanStart)
 	by := intervalCPU(p.previous, census.rows, roots, exits, start, end, cores)
 	measured := read && p.previous != nil && !start.IsZero()
 	p.previous, p.readAt = census.rows, end
@@ -270,11 +296,11 @@ func (d *Daemon) sampleNativeInterval(p *platformSampler, cores float64, collect
 // safety: a command can exit after its row was read. Its reporter keeps the process
 // queryable until the daemon acknowledges the receipt. Refresh enrolled
 // identities before closing, including any that joined during enumeration.
-func (c processCensus) refreshRegistrations(roots []OwnedRoot, scanStart time.Time) {
+func (c processCensus) refreshRegistrations(roots []OwnedRoot) {
 	var parents map[int]bool
 	for _, r := range roots {
 		for pid, b := range r.registered {
-			if b == nil || b.At.Before(scanStart) {
+			if b == nil {
 				continue
 			}
 			token := r.Births[pid]
