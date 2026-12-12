@@ -9,7 +9,10 @@ import (
 
 func TestCPUIntervalOverlappingHolders(t *testing.T) {
 	d := newHTTPAdmissionTest(t, &admissionMemoryStore{})
+	now := time.Unix(100, 0)
+	d.cfg.Now = func() time.Time { return now }
 	grant := func(name string) string {
+		now = now.Add(time.Second)
 		in := admissionTestInput(t, name, .25)
 		return admissionResponse(t, admissionHTTPCall(t, d, http.MethodPost, "/requests", in)).ID
 	}
@@ -25,7 +28,7 @@ func TestCPUIntervalOverlappingHolders(t *testing.T) {
 	}
 	release(second)
 	grant("new")
-	if root := d.holderSample()[0]; !root.HeldSince.After(initial) {
+	if root := d.holderSample()[0]; !root.HeldSince.Equal(now) {
 		t.Fatal("a fresh grant inherited the released hold")
 	}
 }
