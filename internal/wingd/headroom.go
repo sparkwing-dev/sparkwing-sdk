@@ -51,7 +51,7 @@ func (d *Daemon) refreshHostSample(refreshCapacity bool) {
 	if refreshCapacity {
 		d.applyCapacity(stat)
 	}
-	if stat.repeatedCPU {
+	if stat.deferCPUInterval {
 		return
 	}
 	stat = d.container.apply(stat)

@@ -3,6 +3,8 @@ package wingd
 import (
 	"runtime"
 	"time"
+
+	"github.com/sparkwing-dev/sparkwing/internal/procgroup"
 )
 
 type commandPhase uint8
@@ -14,10 +16,21 @@ const (
 )
 
 func readCommandCPU(pid int, birth string, terminal bool) (commandCPUReading, error) {
-	if terminal {
-		return inspectCommandCPU(pid, birth, commandFinished)
+	if !terminal {
+		return inspectCommandCPU(pid, birth, commandEnrolled)
 	}
-	return inspectCommandCPU(pid, birth, commandEnrolled)
+	exit, err := inspectCommandCPU(pid, birth, commandFinished)
+	exit.token = birth
+	if err != nil || len(exit.parentChain) == 0 {
+		return exit, err
+	}
+	parent := exit.parentChain[0]
+	if token, err := procgroup.ProcessBirth(parent.pid); err == nil {
+		if reading, err := inspectCommandCPU(parent.pid, token, commandSampled); err == nil && reading.StartTicks == parent.startTicks {
+			exit.parentReapedSeconds = reading.reapedSeconds
+		}
+	}
+	return exit, nil
 }
 
 type commandCounters struct {
@@ -32,7 +45,9 @@ type commandCPUReading struct {
 	StartTicks                 uint64
 	Birth, Finished, HeldSince time.Time
 	Seconds, reapedSeconds     float64
+	parentReapedSeconds        float64
 	familyUncertain            bool
+	token                      string
 	registered                 *commandCounters
 	parentChain                []processIdentity
 }
@@ -46,7 +61,7 @@ type processCPUReading struct {
 	parentPID, owner                int
 	ownerSince                      time.Time
 	cpuSeconds, reapedSeconds       float64
-	pendingReapSeconds              float64
+	pendingReaps                    map[processIdentity]reapReceipt
 	parentUncertain, reapsUncertain bool
 	familyBaseline                  bool
 	registrationAt                  time.Time
@@ -180,25 +195,6 @@ func intervalCPU(before, after map[int]processCPUReading, roots []OwnedRoot, exi
 		}
 	}
 	debits, unlinked := c.transfers(before)
-	for pid, row := range after {
-		prior := before[pid]
-		if prior.startTicks != row.startTicks {
-			continue
-		}
-		id := processIdentity{pid, row.startTicks}
-		debit := debits[id]
-		debit.seconds += prior.pendingReapSeconds
-		if pending := prior.pendingReapSeconds + debit.receiptSeconds; pending > 0 {
-			// safety: an exit receipt can precede the parent's wait. Carry its debit
-			// forward until the parent's reaped CPU counter grows enough to cover it.
-			growth := max(0, row.reapedSeconds-prior.reapedSeconds)
-			row.pendingReapSeconds = min(pending, max(0, debit.seconds-growth))
-			after[pid] = row
-		}
-		if prior.pendingReapSeconds > 0 {
-			debits[id] = debit
-		}
-	}
 	registrations := make(map[int]*commandCounters)
 	for _, r := range roots {
 		for pid, registration := range r.registered {
@@ -278,6 +274,10 @@ func intervalCPU(before, after map[int]processCPUReading, roots []OwnedRoot, exi
 }
 
 func (d *Daemon) sampleNativeInterval(p *platformSampler, cores float64, collect func() (processCensus, bool)) (HostStat, map[int]float64, bool, error) {
+	return d.sampleCPUInterval(p, cores, collect, (*cpuTracker).busyCores)
+}
+
+func (d *Daemon) sampleCPUInterval(p *platformSampler, cores float64, collect func() (processCensus, bool), hostCPU func(*cpuTracker, float64) (float64, bool)) (HostStat, map[int]float64, bool, error) {
 	stat, err := sampleHost()
 	if err != nil {
 		return stat, nil, false, err
@@ -288,13 +288,30 @@ func (d *Daemon) sampleNativeInterval(p *platformSampler, cores float64, collect
 	d.mu.Lock()
 	roots := d.holderSampleLocked()
 	if read {
-		census.refreshRegistrations(roots, time.Time{})
+		census.refreshCommandCPU(roots, commandSampled, time.Time{})
+		census.includeUnreaped(d.commandExits)
 	}
-	stat.BusyCores, stat.CPUMeasured = p.cpu.busyCores(stat.TotalCores)
-	end := time.Now()
+	base := p.cpu
+	var end time.Time
+	for attempt := 0; ; attempt++ {
+		candidate := base
+		stat.BusyCores, stat.CPUMeasured = hostCPU(&candidate, stat.TotalCores)
+		end = time.Now()
+		if !read || runtime.GOOS != "linux" || !census.refreshCommandCPU(roots, commandFinished, time.Time{}) {
+			p.cpu = candidate
+			break
+		}
+		// safety: Linux reports zombie counters without an exit timestamp. Take the host
+		// endpoint again after the final counters, retaining the original interval baseline.
+		if attempt == 2 {
+			stat.deferCPUInterval = true
+			d.mu.Unlock()
+			return stat, nil, false, nil
+		}
+	}
 	start := p.readAt
 	if p.cpu.unchanged && !start.IsZero() {
-		stat.repeatedCPU = true
+		stat.deferCPUInterval = true
 		d.mu.Unlock()
 		return stat, nil, false, nil
 	}
@@ -302,7 +319,7 @@ func (d *Daemon) sampleNativeInterval(p *platformSampler, cores float64, collect
 	// with a kernel exit timestamp, this second read closes the gap between
 	// the last per-command reading and the host counter.
 	if read && (runtime.GOOS == "darwin" || runtime.GOOS == "windows") {
-		census.refreshRegistrations(roots, end)
+		census.refreshCommandCPU(roots, commandFinished, end)
 	}
 	exits := d.commandExits
 	d.commandExits = nil
@@ -321,11 +338,8 @@ func (d *Daemon) sampleNativeInterval(p *platformSampler, cores float64, collect
 // safety: a command can exit after its row was read. Its reporter keeps the process
 // queryable until the daemon acknowledges the receipt. Refresh enrolled
 // identities before closing, including any that joined during enumeration.
-func (c processCensus) refreshRegistrations(roots []OwnedRoot, finishedBy time.Time) {
-	phase := commandSampled
-	if !finishedBy.IsZero() {
-		phase = commandFinished
-	}
+func (c processCensus) refreshCommandCPU(roots []OwnedRoot, phase commandPhase, finishedBy time.Time) bool {
+	changed := false
 	var parents map[int]bool
 	for _, r := range roots {
 		for pid, b := range r.registered {
@@ -334,10 +348,11 @@ func (c processCensus) refreshRegistrations(roots []OwnedRoot, finishedBy time.T
 			}
 			token := r.Births[pid]
 			v, err := inspectCommandCPU(pid, token, phase)
-			if err != nil || phase == commandFinished && v.Finished.After(finishedBy) {
+			if err != nil || !finishedBy.IsZero() && v.Finished.After(finishedBy) {
 				continue
 			}
 			row := c.rows[pid]
+			changed = changed || row.startTicks != v.StartTicks || row.cpuSeconds != v.Seconds || row.reapedSeconds != v.reapedSeconds
 			if row.startTicks != v.StartTicks {
 				row = processCPUReading{startTicks: v.StartTicks, birth: v.Birth, token: token, parentUncertain: true}
 				c.before[pid], c.after[pid] = row, row
@@ -355,5 +370,33 @@ func (c processCensus) refreshRegistrations(roots []OwnedRoot, finishedBy time.T
 			row.cpuSeconds, row.reapedSeconds = v.Seconds, v.reapedSeconds
 			c.rows[pid] = row
 		}
+	}
+	return changed
+}
+
+// safety: a lease can be released after the census but before the kernel transfers
+// the child's CPU to its parent. Keep its birth identity until the parent waits.
+func (c processCensus) includeUnreaped(exits []commandCPUReading) {
+	for _, exit := range exits {
+		if len(exit.parentChain) == 0 {
+			continue
+		}
+		row := c.rows[exit.PID]
+		if row.startTicks == exit.StartTicks && row.parentPID > 0 && c.after[exit.PID].startTicks == exit.StartTicks && c.after[exit.PID].parentPID == row.parentPID {
+			continue
+		}
+		reading, err := inspectCommandCPU(exit.PID, exit.token, commandFinished)
+		if err != nil || reading.StartTicks != exit.StartTicks || len(reading.parentChain) == 0 {
+			continue
+		}
+		parent := reading.parentChain[0]
+		if c.before[parent.pid].startTicks != parent.startTicks || c.after[parent.pid].startTicks != parent.startTicks {
+			continue
+		}
+		row = processCPUReading{
+			startTicks: exit.StartTicks, token: exit.token, birth: exit.Birth,
+			parentPID: parent.pid, cpuSeconds: exit.Seconds, reapedSeconds: exit.reapedSeconds,
+		}
+		c.before[exit.PID], c.rows[exit.PID], c.after[exit.PID] = row, row, row
 	}
 }

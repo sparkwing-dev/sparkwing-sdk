@@ -263,16 +263,73 @@ func waitCPUInterval(t *testing.T, p *platformSampler) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	probe := p.cpu
-	var worker *intervalWorker
 	for ctx.Err() == nil {
 		if _, advanced := probe.busyCores(float64(runtime.NumCPU())); advanced {
 			return
 		}
-		if worker == nil {
-			worker = newIntervalWorker(t)
-		}
-		worker.send(t, "advance kernel counters")
-		worker.expect(t, "done")
+		runtime.Gosched()
 	}
 	t.Fatal("kernel host CPU counters did not advance")
+}
+
+func TestCPUIntervalExitAtHostEndpoint(t *testing.T) {
+	d := newHTTPAdmissionTest(t, &admissionMemoryStore{})
+	p := &platformSampler{}
+	holder, worker := newIntervalWorker(t), newIntervalWorker(t)
+	in := admissionTestInput(t, "holder", .25)
+	in.RootPID, in.Request.PID, in.ProcessBirth = holder.cmd.Process.Pid, holder.cmd.Process.Pid, holder.birth
+	grant := admissionResponse(t, admissionHTTPCall(t, d, http.MethodPost, "/requests", in))
+	report := func(done bool) {
+		admissionResponse(t, admissionHTTPCall(t, d, http.MethodPost, "/requests/"+grant.ID+"/command", map[string]any{"pid": worker.cmd.Process.Pid, "process_birth": worker.birth, "finished": done}))
+	}
+	report(false)
+	poll := func(collect func() (processCensus, bool)) float64 {
+		t.Helper()
+		st, _, _, err := d.sampleNativeInterval(p, 2, collect)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.ownedBusyCores * st.CPUWindowEnd.Sub(st.CPUWindowStart).Seconds()
+	}
+	poll(readProcessCensus)
+	baseline := p.previous[worker.cmd.Process.Pid].cpuSeconds
+	waitCPUInterval(t, p)
+	pollAtHostRead := func() float64 {
+		t.Helper()
+		count := 0
+		read := func(c *cpuTracker, cores float64) (float64, bool) {
+			if count == 0 {
+				worker.send(t, "burn")
+				worker.expect(t, "done")
+				worker.send(t, "exit")
+				if err := procgroup.WaitForExit(worker.cmd.Process.Pid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			count++
+			return c.busyCores(cores)
+		}
+		st, _, _, err := d.sampleCPUInterval(p, 2, readProcessCensus, read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS == "linux" && count < 2 {
+			t.Fatalf("host counter read %d time(s), want at least two after command counters changed", count)
+		}
+		return st.ownedBusyCores * st.CPUWindowEnd.Sub(st.CPUWindowStart).Seconds()
+	}
+	first := pollAtHostRead()
+	report(true)
+	if err := worker.cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	want := (worker.cmd.ProcessState.UserTime() + worker.cmd.ProcessState.SystemTime()).Seconds() - baseline
+	outside := newIntervalWorker(t)
+	outside.send(t, "burn")
+	outside.expect(t, "done")
+	waitCPUInterval(t, p)
+	next := poll(readProcessCensus)
+	if want < .04 || math.Abs(first-want) > .035 || next > .035 {
+		t.Fatalf("kernel %.4fs; exit window %.4fs, following window %.4fs", want, first, next)
+	}
 }

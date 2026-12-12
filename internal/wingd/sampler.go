@@ -6,7 +6,7 @@ import (
 )
 
 type HostStat struct {
-	repeatedCPU                  bool
+	deferCPUInterval             bool
 	CPUWindowStart, CPUWindowEnd time.Time
 	ownedBusyCores               float64
 

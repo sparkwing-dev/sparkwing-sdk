@@ -32,17 +32,19 @@ func TestCPUIntervalOverlappingHolders(t *testing.T) {
 
 func TestCPUIntervalReceiptPrecedesParentWait(t *testing.T) {
 	start := time.Unix(100, 0)
-	parent := processCPUReading{owner: 10, startTicks: 5, ownerSince: start}
-	prior := map[int]processCPUReading{10: parent}
-	after := map[int]processCPUReading{10: parent}
-	exit := commandCPUReading{PID: 12, Owner: 10, StartTicks: 8, HeldSince: start, Finished: start.Add(time.Millisecond), Seconds: .5, registered: &commandCounters{At: start}, parentChain: []processIdentity{{10, 5}}}
-	end := start.Add(time.Second)
-	if got := intervalCPU(prior, after, nil, []commandCPUReading{exit}, start, end, 2)[10]; got != .5 {
-		t.Fatalf("receipt credited %.3fs, want 0.5s", got)
-	}
-	parent.reapedSeconds = .7
-	if got := intervalCPU(after, map[int]processCPUReading{10: parent}, nil, nil, end, end.Add(time.Second), 2)[10]; math.Abs(got-.2) > 1e-8 {
-		t.Fatalf("parent credited %.3fs, want 0.2s from its other child", got)
+	parent := processCPUReading{owner: 10, startTicks: 5, ownerSince: start, reapedSeconds: 2}
+	for _, prior := range []map[int]processCPUReading{nil, {10: parent}} {
+		after := map[int]processCPUReading{10: parent}
+		exit := commandCPUReading{PID: 12, Owner: 10, StartTicks: 8, HeldSince: start, Finished: start.Add(time.Millisecond), Seconds: .5, parentReapedSeconds: 2, registered: &commandCounters{At: start}, parentChain: []processIdentity{{10, 5}}}
+		end := start.Add(time.Second)
+		if got := intervalCPU(prior, after, nil, []commandCPUReading{exit}, start, end, 2)[10]; got != .5 {
+			t.Fatalf("receipt credited %.3fs, want 0.5s", got)
+		}
+		reaped := parent
+		reaped.reapedSeconds += .7
+		if got := intervalCPU(after, map[int]processCPUReading{10: reaped}, nil, nil, end, end.Add(time.Second), 2)[10]; math.Abs(got-.2) > 1e-8 {
+			t.Fatalf("parent credited %.3fs, want 0.2s from its other child", got)
+		}
 	}
 }
 
@@ -137,5 +139,45 @@ func TestCPUIntervalFinalCounterTransfer(t *testing.T) {
 		if first != want || next != 0 {
 			t.Fatalf("exit %v from interval start: credited %.3fs then %.3fs, want %.3fs then zero", exitOffset, first, next, want)
 		}
+	}
+}
+
+func TestCPUIntervalReceiptBeforeChildAppears(t *testing.T) {
+	start := time.Unix(100, 0)
+	parent := processCPUReading{owner: 10, startTicks: 5, ownerSince: start}
+	child := processCPUReading{owner: 10, startTicks: 8, ownerSince: start, parentPID: 10, parentStartTicks: 5, cpuSeconds: .5}
+	exit := commandCPUReading{PID: 12, Owner: 10, StartTicks: 8, HeldSince: start, Finished: start.Add(time.Millisecond), Seconds: .5, registered: &commandCounters{At: start}, parentChain: []processIdentity{{10, 5}}}
+	before := map[int]processCPUReading{10: parent}
+	sample := func(after map[int]processCPUReading, exits []commandCPUReading, want float64) {
+		t.Helper()
+		end := start.Add(time.Second)
+		if got := intervalCPU(before, after, nil, exits, start, end, 2)[10]; got != want {
+			t.Fatalf("interval ending %s: credited %.3fs, want %.3fs", end, got, want)
+		}
+		before, start = after, end
+	}
+	sample(map[int]processCPUReading{10: parent}, []commandCPUReading{exit}, .5)
+	parent.reapedSeconds = .25
+	sample(map[int]processCPUReading{10: parent, 12: child}, nil, .25)
+	parent.reapedSeconds += .5
+	sample(map[int]processCPUReading{10: parent}, nil, 0)
+	parent.reapedSeconds += .25
+	sample(map[int]processCPUReading{10: parent}, nil, .25)
+}
+
+func TestCPUIntervalSiblingReapedBeforeReceipt(t *testing.T) {
+	start := time.Unix(100, 0)
+	parent := processCPUReading{owner: 10, startTicks: 5, ownerSince: start, reapedSeconds: 1}
+	before := map[int]processCPUReading{10: parent}
+	parent.reapedSeconds += .75
+	after := map[int]processCPUReading{10: parent}
+	exit := commandCPUReading{PID: 12, Owner: 10, StartTicks: 8, HeldSince: start, Finished: start.Add(time.Millisecond), Seconds: .5, registered: &commandCounters{At: start}, parentChain: []processIdentity{{10, 5}}, parentReapedSeconds: parent.reapedSeconds}
+	end := start.Add(time.Second)
+	if got := intervalCPU(before, after, nil, []commandCPUReading{exit}, start, end, 2)[10]; got != 1.25 {
+		t.Fatalf("reaped sibling and newly exited command used 1.25s, credited %.3fs", got)
+	}
+	parent.reapedSeconds += .5
+	if got := intervalCPU(after, map[int]processCPUReading{10: parent}, nil, nil, end, end.Add(time.Second), 2)[10]; got != 0 {
+		t.Fatalf("command's reap credited %.3fs a second time", got)
 	}
 }

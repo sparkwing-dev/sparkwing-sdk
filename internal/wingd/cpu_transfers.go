@@ -1,8 +1,19 @@
 package wingd
 
+import (
+	"cmp"
+	"maps"
+	"slices"
+)
+
+type reapReceipt struct {
+	seconds, parentFloor float64
+}
+
 type reapedTransfer struct {
-	seconds, unlinked, receiptSeconds float64
-	uncertain                         bool
+	seconds, unlinked float64
+	receipts          map[processIdentity]reapReceipt
+	uncertain         bool
 }
 
 type reapCensus struct {
@@ -34,8 +45,19 @@ func (c reapCensus) transfers(before map[int]processCPUReading) (map[processIden
 		for _, p := range exit.parentChain {
 			if _, ok := c.owner(p); ok {
 				t := debits[p]
-				t.seconds += exit.Seconds + exit.reapedSeconds
-				t.receiptSeconds += exit.Seconds + exit.reapedSeconds
+				seconds := exit.Seconds + exit.reapedSeconds
+				if _, terminal := c.final[p]; terminal {
+					t.seconds += seconds
+				} else {
+					if t.receipts == nil {
+						t.receipts = make(map[processIdentity]reapReceipt)
+					}
+					receipt := reapReceipt{seconds: seconds}
+					if p == exit.parentChain[0] {
+						receipt.parentFloor = exit.parentReapedSeconds
+					}
+					t.receipts[id] = receipt
+				}
 				debits[p] = t
 				linked = true
 				break
@@ -85,5 +107,45 @@ func (c reapCensus) transfers(before map[int]processCPUReading) (map[processIden
 			debits[p] = t
 		}
 	}
+	for pid, row := range c.live {
+		id := processIdentity{pid, row.startTicks}
+		prior := before[pid]
+		if prior.startTicks != row.startTicks {
+			prior = processCPUReading{}
+		}
+		debit := debits[id]
+		if len(prior.pendingReaps) == 0 && len(debit.receipts) == 0 {
+			continue
+		}
+		if debit.receipts == nil {
+			debit.receipts = make(map[processIdentity]reapReceipt)
+		}
+		for child, receipt := range prior.pendingReaps {
+			if c.live[child.pid].startTicks != child.startTicks {
+				debit.receipts[child] = receipt
+			}
+		}
+		row.pendingReaps = debit.settleReceipts(prior.reapedSeconds, row.reapedSeconds)
+		debits[id], c.live[pid] = debit, row
+	}
 	return debits, unlinked
+}
+
+// safety: settle the highest parent floor first. An older receipt could otherwise
+// consume counter growth that is the only evidence of a later child's reap.
+func (t *reapedTransfer) settleReceipts(previous, current float64) map[processIdentity]reapReceipt {
+	ids := slices.SortedFunc(maps.Keys(t.receipts), func(a, b processIdentity) int {
+		return cmp.Or(cmp.Compare(t.receipts[b].parentFloor, t.receipts[a].parentFloor), cmp.Compare(a.startTicks, b.startTicks), cmp.Compare(a.pid, b.pid))
+	})
+	available := current - previous - t.seconds
+	settled := 0.0
+	for _, id := range ids {
+		receipt := t.receipts[id]
+		if min(available, current-receipt.parentFloor)-settled+1e-9 >= receipt.seconds {
+			settled += receipt.seconds
+			delete(t.receipts, id)
+		}
+	}
+	t.seconds += settled
+	return t.receipts
 }

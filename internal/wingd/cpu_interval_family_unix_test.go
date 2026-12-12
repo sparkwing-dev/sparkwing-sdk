@@ -113,3 +113,74 @@ wait "$existing" || true`, "sh", os.Args[0])
 		t.Fatalf("credited a released job twice: %.4fs", again)
 	}
 }
+
+func TestCPUIntervalSiblingsReapedSeparately(t *testing.T) {
+	d := newHTTPAdmissionTest(t, &admissionMemoryStore{})
+	grant := func(in AdmissionHTTPRequest) AdmissionHTTPState {
+		t.Helper()
+		return admissionResponse(t, admissionHTTPCall(t, d, http.MethodPost, "/requests", in))
+	}
+	parent := os.Getpid()
+	grant(admissionTestInput(t, "parent", .25))
+	holder := newIntervalWorker(t)
+	in := admissionTestInput(t, "separate lease", .25)
+	in.RootPID, in.Request.PID, in.ProcessBirth = holder.cmd.Process.Pid, holder.cmd.Process.Pid, holder.birth
+	lease := grant(in)
+	path := "/requests/" + lease.ID
+	p := &platformSampler{}
+	poll := func(collect func() (processCensus, bool)) float64 {
+		t.Helper()
+		st, by, _, err := d.sampleNativeInterval(p, 8, collect)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return by[parent] * st.CPUWindowEnd.Sub(st.CPUWindowStart).Seconds()
+	}
+	poll(readProcessCensus)
+	waitCPUInterval(t, p)
+	var first *intervalWorker
+	poll(func() (processCensus, bool) {
+		c, ok := readProcessCensus()
+		first = newIntervalWorker(t)
+		report := func(done bool) {
+			admissionResponse(t, admissionHTTPCall(t, d, http.MethodPost, path+"/command", map[string]any{"pid": first.cmd.Process.Pid, "process_birth": first.birth, "finished": done}))
+		}
+		report(false)
+		first.send(t, "burn")
+		first.expect(t, "done")
+		first.send(t, "exit")
+		if err := procgroup.WaitForExit(first.cmd.Process.Pid); err != nil {
+			t.Fatal(err)
+		}
+		report(true)
+		admissionResponse(t, admissionHTTPCall(t, d, http.MethodDelete, path, nil))
+		return c, ok
+	})
+	before := p.previous[parent]
+	if p.previous[first.cmd.Process.Pid].cpuSeconds < .04 {
+		t.Fatal("lost unreaped command after lease release")
+	}
+	second := newIntervalWorker(t)
+	second.send(t, "burn")
+	second.expect(t, "done")
+	second.send(t, "exit")
+	if err := second.cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	waitCPUInterval(t, p)
+	got := poll(readProcessCensus)
+	current := p.previous[parent]
+	want := (second.cmd.ProcessState.UserTime() + second.cmd.ProcessState.SystemTime()).Seconds() + current.cpuSeconds - before.cpuSeconds
+	if math.Abs(got-want) > .035 {
+		t.Fatalf("second child and parent used %.4fs, credited %.4fs", want, got)
+	}
+	if err := first.cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	waitCPUInterval(t, p)
+	got = poll(readProcessCensus)
+	want = p.previous[parent].cpuSeconds - current.cpuSeconds
+	if math.Abs(got-want) > .035 {
+		t.Fatalf("first child's reap: parent used %.4fs, credited %.4fs", want, got)
+	}
+}
