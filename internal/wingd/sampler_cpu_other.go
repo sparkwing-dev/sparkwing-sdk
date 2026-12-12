@@ -2,6 +2,6 @@
 
 package wingd
 
-type cpuTracker struct{}
+type cpuTracker struct{ unchanged bool }
 
 func (c *cpuTracker) busyCores(float64) (float64, bool) { return 0, false }

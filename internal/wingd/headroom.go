@@ -40,9 +40,10 @@ func (d *Daemon) refreshHeadroom() {
 }
 
 func (d *Daemon) refreshHostSample(refreshCapacity bool) {
-	roots := d.holderSample()
+	d.sampleMu.Lock()
+	defer d.sampleMu.Unlock()
 	d.sampleProcessUsage(d.measurementSample())
-	stat, ownedByRoot, ownedMeasured, err := d.sampleHostAndOwned(roots)
+	stat, ownedByRoot, ownedMeasured, err := d.sampleHostAndOwned()
 	if err != nil {
 		d.cfg.logf("host sample: %v", err)
 		return
@@ -50,15 +51,22 @@ func (d *Daemon) refreshHostSample(refreshCapacity bool) {
 	if refreshCapacity {
 		d.applyCapacity(stat)
 	}
+	if stat.repeatedCPU {
+		return
+	}
 	stat = d.container.apply(stat)
 	d.applyHeadroomSample(stat, ownedByRoot, ownedMeasured)
 }
 
-func (d *Daemon) sampleHostAndOwned(roots []OwnedRoot) (HostStat, map[int]float64, bool, error) {
+func (d *Daemon) sampleHostAndOwned() (HostStat, map[int]float64, bool, error) {
 	// safety: the container clamp runs on the stat after this call, so reading
 	// TotalCores off the returned stat would bound owned CPU at the machine's
 	// capacity rather than at the smaller one admission actually hands out.
 	arbitrated := d.container.arbitratedCores(float64(runtime.NumCPU()))
+	if native, ok := d.sampler.(*platformSampler); ok {
+		return d.sampleNativeInterval(native, arbitrated, readProcessCensus)
+	}
+	roots := d.holderSample()
 	if paired, ok := d.sampler.(pairedHostOwnedSampler); ok {
 		return paired.SampleWithOwned(roots, arbitrated)
 	}
@@ -83,6 +91,9 @@ func (d *Daemon) applyHeadroomSample(stat HostStat, ownedByRoot map[int]float64,
 	}
 	now := d.now()
 	ownedBusy, withoutProcess, awaitingMeasure, processGone := d.ownedBusyLocked(ownedByRoot)
+	if !stat.CPUWindowEnd.IsZero() {
+		ownedBusy = stat.ownedBusyCores
+	}
 	impossible := false
 	if stat.CPUMeasured && ownedBusy > stat.BusyCores {
 		// safety: this daemon's runs cannot have used more CPU than the host ran. A
@@ -173,7 +184,12 @@ func (d *Daemon) applyHeadroomSample(stat HostStat, ownedByRoot map[int]float64,
 		d.cpuMeasured != stat.CPUMeasured ||
 		d.memMeasured != stat.MemoryMeasured ||
 		now.Sub(d.headroomAt) >= d.cfg.headroomMaxAge()
-	d.recordJournal("headroom_sample", nil, map[string]any{"total_cores": stat.TotalCores, "total_memory": stat.TotalMemoryBytes, "reserved_cores": reservedCores, "reserved_memory": reservedMem, "external_cores": externalCores, "external_memory": externalMem, "budget": journalBudget(d.cfg.Budget), "target_cores": targetCores, "target_memory": targetMem, "changed": changed})
+	data := map[string]any{"total_cores": stat.TotalCores, "total_memory": stat.TotalMemoryBytes, "reserved_cores": reservedCores, "reserved_memory": reservedMem, "external_cores": externalCores, "external_memory": externalMem, "budget": journalBudget(d.cfg.Budget), "target_cores": targetCores, "target_memory": targetMem, "changed": changed}
+	if stat.CPUMeasured && !stat.CPUWindowStart.IsZero() {
+		data["sample_start"], data["sample_end"] = stat.CPUWindowStart, stat.CPUWindowEnd
+		data["host_busy_cores"], data["owned_cores"] = stat.BusyCores, ownedBusy
+	}
+	d.recordJournal("headroom_sample", nil, data)
 	if !changed {
 		d.mu.Unlock()
 		return
@@ -303,26 +319,44 @@ func (d *Daemon) ownedBusyLocked(ownedByRoot map[int]float64) (owned float64, wi
 func (d *Daemon) holderSample() []OwnedRoot {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	since := map[int]time.Time{}
+	return d.holderSampleLocked()
+}
+
+func (d *Daemon) holderSampleLocked() []OwnedRoot {
+	byPID := map[int]*OwnedRoot{}
 	for _, c := range d.byRun {
 		if c.role != roleHolder || c.pid <= 0 {
 			continue
 		}
-		// safety: two runs sharing a process tree are one root, and the earlier
-		// hold bounds how old that tree's processes can be.
-		if held, seen := since[c.pid]; !seen || c.startAt.Before(held) {
-			since[c.pid] = c.startAt
+		root := byPID[c.pid]
+		if root == nil {
+			root = &OwnedRoot{PID: c.pid, HeldSince: c.startAt, Births: map[int]string{}, registered: map[int]*commandCounters{}}
+			byPID[c.pid] = root
+		}
+		if c.startAt.Before(root.HeldSince) {
+			root.HeldSince = c.startAt
+		}
+		ticket := d.admissionTickets[c.ticketID]
+		if ticket == nil {
+			continue
+		}
+		root.Births[c.pid] = ticket.Input.ProcessBirth
+		if c.measurementPID > 0 && c.measurementPID != c.pid {
+			root.Members = append(root.Members, c.measurementPID)
+			root.Births[c.measurementPID] = c.measurementBirth
+		}
+		for pid, cmd := range ticket.Commands {
+			root.Members = append(root.Members, pid)
+			root.Births[pid] = cmd.Birth
+			root.registered[pid] = cmd.Counters
 		}
 	}
-	pids := make([]int, 0, len(since))
-	for pid := range since {
-		pids = append(pids, pid)
+	roots := make([]OwnedRoot, 0, len(byPID))
+	for _, root := range byPID {
+		sort.Ints(root.Members)
+		roots = append(roots, *root)
 	}
-	sort.Ints(pids)
-	roots := make([]OwnedRoot, 0, len(pids))
-	for _, pid := range pids {
-		roots = append(roots, OwnedRoot{PID: pid, HeldSince: since[pid]})
-	}
+	sort.Slice(roots, func(i, j int) bool { return roots[i].PID < roots[j].PID })
 	return roots
 }
 

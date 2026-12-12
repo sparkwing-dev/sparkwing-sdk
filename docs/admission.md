@@ -205,7 +205,10 @@ revision, so promotions saved together can be read in order.
 
 ## External load
 
-Admission subtracts CPU that other programs use from what it grants. CPU used
+Admission subtracts CPU used by other programs from grantable capacity. It
+measures host busy CPU from cumulative kernel counters. Work by programs
+that exit between readings still counts. The daemon also tracks the CPU of
+commands registered to a job, from registration through exit. CPU used
 by a job's own processes is never external: on Linux, Windows and macOS the
 daemon follows the process tree of the host process that started the job and
 counts all of that tree's CPU as Sparkwing load. Admission charges the job its

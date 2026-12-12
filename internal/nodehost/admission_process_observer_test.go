@@ -30,7 +30,7 @@ func (l processTrackingLease) TrackProcess(ctx context.Context, pid int) error {
 	return l.track(ctx, pid)
 }
 
-func (processTrackingLease) TrackCommand(context.Context, int, string) error { return nil }
+func (processTrackingLease) TrackCommand(context.Context, int, string, bool) error { return nil }
 
 func TestAdmissionRegistersSpawnedJobProcessBeforeProtocolRequests(t *testing.T) {
 	for _, fail := range []bool{false, true} {

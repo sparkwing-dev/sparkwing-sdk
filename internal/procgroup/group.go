@@ -288,6 +288,9 @@ func start(cmd *exec.Cmd, session bool) (*Group, error) {
 	return g, nil
 }
 
+// WaitForExit waits for a child while retaining its OS accounting record for the caller.
+func WaitForExit(pid int) error { return waitLeaderExit(pid) }
+
 func (g *Group) ID() int { return g.id }
 
 func (g *Group) LeaderExited() <-chan struct{} { return g.leaderDone }

@@ -3,7 +3,6 @@
 package procgroup
 
 import (
-	"encoding/binary"
 	"errors"
 	"syscall"
 	"unsafe"
@@ -12,24 +11,45 @@ import (
 )
 
 func waitLeaderExit(pid int) error {
-	_, err := leaderExit(pid, unix.WEXITED|unix.WNOWAIT)
+	_, err := WaitForExitCode(pid)
 	return err
 }
 
-func leaderExitedNow(pid int) (bool, error) {
-	return leaderExit(pid, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT)
+// WaitForExitCode reads the child's native exit code before its parent reaps it.
+// A negative code indicates termination by signal.
+func WaitForExitCode(pid int) (int, error) {
+	info, err := leaderExit(pid, unix.WEXITED|unix.WNOWAIT)
+	const cldExited = 1
+	if err != nil || info.code != cldExited {
+		return -1, err
+	}
+	return int(info.status), nil
 }
 
-func leaderExit(pid, options int) (bool, error) {
+func leaderExitedNow(pid int) (bool, error) {
+	info, err := leaderExit(pid, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT)
+	return info.signo != 0, err
+}
+
+// safety: the SIGCHLD fields occupy the first six words of Darwin's siginfo_t.
+type childSignalInfo struct {
+	signo  int32
+	_      int32
+	code   int32
+	_      [2]int32
+	status int32
+	_      [128 - 6*4]byte
+}
+
+func leaderExit(pid, options int) (childSignalInfo, error) {
 	for {
-		// safety: waitid writes a siginfo_t here; 128 bytes exceeds its size on every darwin ABI.
-		var info [128]byte
+		var info childSignalInfo
 		_, _, errno := syscall.Syscall6(
 			syscall.SYS_WAITID,
 			1,
 			uintptr(pid),
-			// #nosec G103 -- hands the kernel a stack buffer larger than the siginfo_t it writes
-			uintptr(unsafe.Pointer(&info[0])),
+			// #nosec G103 -- waitid writes its siginfo_t into this buffer
+			uintptr(unsafe.Pointer(&info)),
 			uintptr(options),
 			0,
 			0,
@@ -38,8 +58,8 @@ func leaderExit(pid, options int) (bool, error) {
 			continue
 		}
 		if errno != 0 {
-			return false, errno
+			return info, errno
 		}
-		return binary.NativeEndian.Uint32(info[:4]) != 0, nil
+		return info, nil
 	}
 }

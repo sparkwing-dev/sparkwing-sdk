@@ -23,12 +23,13 @@ func (l *Lease) TrackProcess(ctx context.Context, pid int) error {
 	return l.cl.admissionCall(ctx, http.MethodPost, "/requests/"+url.PathEscape(l.id)+"/process", input, nil, 0)
 }
 
-// TrackCommand adds a host-run command session to the job's measurement. The
-// birth token is the one captured at start, so a reused PID is refused.
-func (l *Lease) TrackCommand(ctx context.Context, pid int, birth string) error {
+// TrackCommand registers a command using its birth token. Call it again with
+// finished set after exit and before reaping so the daemon can read final CPU.
+func (l *Lease) TrackCommand(ctx context.Context, pid int, birth string, finished bool) error {
 	input := struct {
 		PID          int    `json:"pid"`
 		ProcessBirth string `json:"process_birth"`
-	}{PID: pid, ProcessBirth: birth}
+		Finished     bool   `json:"finished,omitempty"`
+	}{PID: pid, ProcessBirth: birth, Finished: finished}
 	return l.cl.admissionCall(ctx, http.MethodPost, "/requests/"+url.PathEscape(l.id)+"/command", input, nil, readOnlyRetryLimit)
 }

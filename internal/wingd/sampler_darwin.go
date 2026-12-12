@@ -100,57 +100,51 @@ func (p *procSampler) sampleMany(pids []int, members map[int][]int) map[int]Proc
 }
 
 func (s *ownedProcSampler) sampleOwned([]OwnedRoot, float64) (map[int]float64, bool) {
-	// safety: darwin attributes owned CPU from the paired host sampler's single
-	// process table. This path serves a host sampler that cannot pair, and has
-	// no second way to measure.
 	return nil, false
 }
 
-// safety: the paired path is reached through a type assertion, so a signature
-// that drifts from the interface fails no build -- it silently stops matching
-// and darwin loses the single snapshot host busy and owned must share.
-var _ pairedHostOwnedSampler = (*platformSampler)(nil)
-
-func (p *platformSampler) SampleWithOwned(roots []OwnedRoot, arbitratedCores float64) (HostStat, map[int]float64, bool, error) {
-	stat, err := sampleHost()
-	if err != nil {
-		return stat, nil, false, err
-	}
-	snapshot, ok := darwinProcessCPUSnapshot()
+func readProcessCensus() (processCensus, bool) {
+	before, ok := darwinProcessBirths()
 	if !ok {
-		return stat, nil, false, nil
+		return processCensus{}, false
 	}
-
-	now := time.Now()
-	previous, previousAt := p.darwinPrev, p.darwinPrevAt
-	p.darwinPrev, p.darwinPrevAt = snapshot, now
-	elapsedSeconds := 0.0
-	if !previousAt.IsZero() {
-		elapsedSeconds = now.Sub(previousAt).Seconds()
+	clock, err := loadDarwinCPUClock()
+	if err != nil {
+		return processCensus{}, false
 	}
-	host, hostMeasured, owned, ownedMeasured := darwinCPUFromSnapshot(
-		snapshot,
-		previous,
-		elapsedSeconds,
-		roots,
-		previousAt,
-		now,
-		stat.TotalCores,
-		arbitratedCores,
-	)
-	stat.BusyCores = host
-	stat.CPUMeasured = hostMeasured
-	return stat, owned, ownedMeasured, nil
+	sampledAt := time.Now()
+	absoluteNow := clock.now()
+	rows := make(map[int]processCPUReading, len(before))
+	for pid, row := range before {
+		if info, ok := clock.processUsage(pid); ok {
+			if info.Start != 0 && info.Start <= absoluteNow {
+				row.earliestBirth = datedOrUndatable(sampledAt, time.Duration(float64(absoluteNow-info.Start)*clock.nanosPerTick)+time.Nanosecond)
+			}
+			row.cpuSeconds = clock.seconds(info.User, info.System)
+			row.reapedSeconds = clock.seconds(info.ChildUser, info.ChildSystem)
+			rows[pid] = row
+		}
+	}
+	after, ok := darwinProcessBirths()
+	if !ok {
+		return processCensus{}, false
+	}
+	return processCensus{before, after, rows}, len(rows) > 0
 }
 
-func darwinProcessCPUSnapshot() (map[int]darwinCPUProcess, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	output, err := procenv.HostCommandContext(ctx, "ps", "-Ao", "pid=,ppid=,time=").Output()
-	if err != nil {
+func darwinProcessBirths() (map[int]processCPUReading, bool) {
+	procs, ok := darwinProcesses()
+	if !ok {
 		return nil, false
 	}
-	return parseDarwinCPUSnapshot(string(output))
+	births := make(map[int]processCPUReading, len(procs))
+	for _, proc := range procs {
+		start := proc.Proc.P_starttime
+		if start.Sec > 0 {
+			births[int(proc.Proc.P_pid)] = processCPUReading{token: fmt.Sprintf("%d:%d", start.Sec, start.Usec), birth: time.Unix(start.Sec, int64(start.Usec)*1000), startTicks: uint64(start.Sec)*1_000_000 + uint64(start.Usec), parentPID: int(proc.Eproc.Ppid), parentUncertain: proc.Eproc.Ppid == 1 || darwinTraced(proc)}
+		}
+	}
+	return births, true
 }
 
 func darwinProcesses() ([]unix.KinfoProc, bool) {

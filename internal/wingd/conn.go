@@ -1,7 +1,10 @@
 package wingd
 
 import (
+	"errors"
 	"time"
+
+	"github.com/sparkwing-dev/sparkwing/internal/procgroup"
 
 	"github.com/sparkwing-dev/sparkwing/internal/admission"
 	"github.com/sparkwing-dev/sparkwing/pkg/wingwire"
@@ -31,9 +34,7 @@ const maxFrame = 8 << 20
 type conn struct {
 	measurementPID   int
 	measurementBirth string
-	// safety: host-run commands by PID and birth live in memory; a restart loses their measurement, not capacity.
-	commands map[int]string
-	ticketID string
+	ticketID         string
 
 	runID        string
 	journalRunID string
@@ -81,14 +82,19 @@ func (c *conn) samplePID() int {
 	return c.measurementPID
 }
 
-func (c *conn) measuredCommands() []int {
+func (ticket *admissionTicket) measuredCommands() []int {
+	if ticket == nil {
+		return nil
+	}
 	var live []int
-	for pid, birth := range c.commands {
-		if actual, err := admissionProcessBirth(pid); err != nil || actual != birth {
-			delete(c.commands, pid)
-			continue
+	for pid, cmd := range ticket.Commands {
+		actual, err := procgroup.ProcessBirth(pid)
+		if actual == cmd.Birth && err == nil && !cmd.Finished && admissionProcessRunning(pid) == nil {
+			live = append(live, pid)
 		}
-		live = append(live, pid)
+		if errors.Is(err, procgroup.ErrProcessAbsent) || err == nil && actual != cmd.Birth {
+			delete(ticket.Commands, pid)
+		}
 	}
 	return live
 }

@@ -245,7 +245,7 @@ func TestWindowsHostCommandNaturalFailureIsNotCancellation(t *testing.T) {
 	if err := session.kill(); err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != 7 || session.signaled(cmd) {
+	if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != 7 || session.signaled(cmd.ProcessState.ExitCode()) {
 		t.Fatalf("natural failure attributed to cancellation: %v", err)
 	}
 }

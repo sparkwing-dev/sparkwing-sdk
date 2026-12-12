@@ -64,38 +64,6 @@ func TestRefreshHeadroom_AnOwnedFigureLargerThanTheHostRanIsTreatedAsUnread(t *t
 	}
 }
 
-func darwinRootHeldAt(pid int, heldSince time.Time) []OwnedRoot {
-	return []OwnedRoot{{PID: pid, HeldSince: heldSince}}
-}
-
-func TestDarwinCPUSnapshot_CreditsOnSightOnlyARootHeldInsideTheWindow(t *testing.T) {
-	previous, ok := parseDarwinCPUSnapshot("1 0 0:00.00\n")
-	if !ok {
-		t.Fatal("parse previous snapshot failed")
-	}
-	current, ok := parseDarwinCPUSnapshot("1 0 0:00.00\n10 1 0:02.00\n")
-	if !ok {
-		t.Fatal("parse current snapshot failed")
-	}
-
-	for name, tc := range map[string]struct {
-		heldSince  time.Time
-		wantFigure bool
-	}{
-		"held before the last reading": {snapshotLastAt.Add(-time.Second), false},
-		"held after this reading":      {snapshotNow.Add(time.Second), false},
-		"held inside the window":       {snapshotLastAt.Add(time.Second), true},
-	} {
-		_, _, byRoot, _ := darwinCPUFromSnapshot(
-			current, previous, 10, darwinRootHeldAt(10, tc.heldSince), snapshotLastAt, snapshotNow, 8, 8)
-		_, figure := byRoot[10]
-		if figure != tc.wantFigure {
-			t.Errorf("%s: root has a figure %v (%v), want %v: with no reading for the root itself only a run held since the last reading can have run all its CPU inside this window, and crediting an older one charges this window for CPU that ran outside it",
-				name, figure, byRoot, tc.wantFigure)
-		}
-	}
-}
-
 func TestOwnedCPU_AMeasuredTreeLosesItsFigureWhenAFirstSeenChildOverrunsTheCeiling(t *testing.T) {
 	previousAt := time.Unix(100, 0)
 	now := previousAt.Add(time.Second)

@@ -138,7 +138,7 @@ type admissionProcessObserverKey struct{}
 
 type admissionProcessTracker interface {
 	TrackProcess(ctx context.Context, pid int) error
-	TrackCommand(ctx context.Context, pid int, birth string) error
+	TrackCommand(ctx context.Context, pid int, birth string, finished bool) error
 }
 
 func observeAdmissionProcess(ctx context.Context, pid int) error {
@@ -148,7 +148,7 @@ func observeAdmissionProcess(ctx context.Context, pid int) error {
 	return nil
 }
 
-func commandMeasurement(ctx context.Context) func(context.Context, int, string) error {
+func commandMeasurement(ctx context.Context) func(context.Context, int, string, bool) error {
 	if tracker, ok := ctx.Value(admissionProcessObserverKey{}).(admissionProcessTracker); ok {
 		return tracker.TrackCommand
 	}

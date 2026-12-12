@@ -11,16 +11,20 @@ import (
 var getSystemTimes = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetSystemTimes")
 
 type cpuTracker struct {
-	prev cpuTotals
-	seen bool
+	unchanged bool
+	prev      cpuTotals
+	seen      bool
 }
 
 func (c *cpuTracker) busyCores(totalCores float64) (float64, bool) {
+	c.unchanged = false
 	cur, ok := windowsCPUTotals()
 	if !ok {
+		c.seen = false
 		return 0, false
 	}
 	previous, seen := c.prev, c.seen
+	c.unchanged = seen && previous == cur
 	c.prev, c.seen = cur, true
 	if !seen {
 		return 0, false

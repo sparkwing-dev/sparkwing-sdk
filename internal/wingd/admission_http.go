@@ -685,6 +685,7 @@ func (d *Daemon) processAdmissionHTTP(w http.ResponseWriter, r *http.Request, su
 	var request struct {
 		PID          int    `json:"pid"`
 		ProcessBirth string `json:"process_birth"`
+		Finished     bool   `json:"finished,omitempty"`
 	}
 	if !decodeAdmissionHTTP(w, r, &request) {
 		return
@@ -693,7 +694,23 @@ func (d *Daemon) processAdmissionHTTP(w http.ResponseWriter, r *http.Request, su
 		writeLoginFailure(w, &apierr.Error{Code: apierr.BadRequest, Message: "pid and process_birth are required"})
 		return
 	}
-	if err := verifyAdmissionProcess(peer, request.PID, request.ProcessBirth); err != nil {
+	var exit commandCPUReading
+	var err error
+	if command {
+		err = verifyProcessAccount(peer, request.PID)
+		if err == nil && request.Finished {
+			exit, err = readCommandCPU(request.PID, request.ProcessBirth, true)
+		} else if err == nil {
+			var birth string
+			birth, err = procgroup.ProcessBirth(request.PID)
+			if err == nil && birth != request.ProcessBirth {
+				err = fmt.Errorf("command PID %d changed identity", request.PID)
+			}
+		}
+	} else {
+		err = verifyAdmissionProcess(peer, request.PID, request.ProcessBirth)
+	}
+	if err != nil {
 		writeLoginFailure(w, &apierr.Error{Code: hosterr.Forbidden, Message: err.Error()})
 		return
 	}
@@ -713,12 +730,48 @@ func (d *Daemon) processAdmissionHTTP(w http.ResponseWriter, r *http.Request, su
 		return
 	}
 	if command {
-		c := ticket.participant
-		c.measuredCommands()
-		if c.commands == nil {
-			c.commands = map[int]string{}
+		prior := ticket.Commands[request.PID]
+		if prior.Birth == request.ProcessBirth && (prior.Finished || !request.Finished) {
+			writeAdmissionJSON(w, ticket.Result)
+			return
 		}
-		c.commands[request.PID] = request.ProcessBirth
+		if request.Finished && prior.Birth != request.ProcessBirth {
+			writeLoginFailure(w, &apierr.Error{Code: apierr.Conflict, Message: "command was not registered on this lease"})
+			return
+		}
+		owner := ticket.participant
+		for _, other := range d.admissionTickets {
+			if other == ticket || !other.Active {
+				continue
+			}
+			if c := other.participant; c != nil && c.role == roleHolder && (c.pid == request.PID || c.samplePID() == request.PID) {
+				owner = c
+			}
+			if other.Commands[request.PID].Birth == request.ProcessBirth {
+				writeLoginFailure(w, &apierr.Error{Code: apierr.Conflict, Message: "command already belongs to another lease"})
+				return
+			}
+		}
+		if ticket.Commands == nil {
+			ticket.Commands = make(map[int]trackedCommand)
+		}
+		if prior.Birth != request.ProcessBirth {
+			if reading, err := readCommandCPU(request.PID, request.ProcessBirth, false); err == nil {
+				prior.Counters = &commandCounters{At: time.Now(), Self: reading.Seconds, Children: reading.reapedSeconds, FamilyUncertain: reading.familyUncertain}
+			} else {
+				prior.Counters = nil
+			}
+		}
+		ticket.Commands[request.PID] = trackedCommand{Birth: request.ProcessBirth, Finished: request.Finished, Counters: prior.Counters}
+		if err := d.saveAdmissionStateLocked(); err != nil {
+			admissionHTTPFailure(w, err)
+			return
+		}
+		if request.Finished && prior.Counters != nil {
+			exit.registered = prior.Counters
+			exit.Owner, exit.HeldSince = owner.pid, owner.startAt
+			d.commandExits = append(d.commandExits, exit)
+		}
 		writeAdmissionJSON(w, ticket.Result)
 		return
 	}

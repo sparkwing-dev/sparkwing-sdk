@@ -184,7 +184,7 @@ type protocolSession struct {
 	commandSessions           []*commandSession
 	execSeq                   uint64
 	commands                  sync.WaitGroup
-	measureCommand            func(context.Context, int, string) error
+	measureCommand            func(context.Context, int, string, bool) error
 	startCommand              func(*exec.Cmd, []string) (*commandSession, error)
 }
 

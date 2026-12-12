@@ -6,13 +6,20 @@ import (
 	"github.com/sparkwing-dev/sparkwing/internal/localhostwire"
 )
 
-func verifyAdmissionProcess(peer localhostwire.LocalPeerIdentity, pid int, birth string) error {
+func verifyProcessAccount(peer localhostwire.LocalPeerIdentity, pid int) error {
 	identity, err := admissionProcessIdentity(pid)
 	if err != nil {
 		return fmt.Errorf("inspect admission holder: %w", err)
 	}
 	if _, err := LocalSubject(identity, peer); err != nil {
 		return fmt.Errorf("admission holder belongs to another account: %w", err)
+	}
+	return nil
+}
+
+func verifyAdmissionProcess(peer localhostwire.LocalPeerIdentity, pid int, birth string) error {
+	if err := verifyProcessAccount(peer, pid); err != nil {
+		return err
 	}
 	actual, err := admissionProcessBirth(pid)
 	if err != nil {

@@ -148,7 +148,7 @@ func (d *Daemon) measurementSample() []OwnedRoot {
 	defer d.mu.Unlock()
 	roots := make([]OwnedRoot, 0, len(d.byRun))
 	for c, pid := range d.measurementPIDsLocked() {
-		roots = append(roots, OwnedRoot{PID: pid, HeldSince: c.startAt, Members: c.measuredCommands()})
+		roots = append(roots, OwnedRoot{PID: pid, HeldSince: c.startAt, Members: d.admissionTickets[c.ticketID].measuredCommands()})
 	}
 	sort.Slice(roots, func(i, j int) bool { return roots[i].PID < roots[j].PID })
 	return roots

@@ -21,6 +21,7 @@ import (
 // safety: cancellation kills the whole session, including children in other process groups; a normal
 // exit leaves background children running, as SDK-run commands did, until the SDK session ends.
 type commandSession struct {
+	reaped     <-chan error
 	pid        int
 	identity   procgroup.SessionIdentity
 	captured   bool
@@ -100,7 +101,7 @@ func (c *commandSession) failure() error {
 
 // perf: one process table read finds live sessions, so thousands of commands cost a kill only where one remains.
 // safety: a record whose kill fails stays in the ledger for the crash sweep.
-func endCommandSessions(sessions []*commandSession) error {
+func cleanupCommandSessions(sessions []*commandSession) error {
 	if len(sessions) == 0 {
 		return nil
 	}
@@ -176,4 +177,4 @@ func startHostCommand(cmd *exec.Cmd, env []string) (*commandSession, error) {
 	return trackHostCommand(cmd, env), nil
 }
 
-func (*commandSession) signaled(cmd *exec.Cmd) bool { return !cmd.ProcessState.Exited() }
+func (*commandSession) signaled(code int) bool { return code < 0 }
